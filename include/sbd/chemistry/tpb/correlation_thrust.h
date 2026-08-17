@@ -140,7 +140,7 @@ public:
             ElemT WeightI = this->Wb[braIdx];
             ElemT WeightJ = this->T[ketIdx];
 
-            this->correlation.TwoDiffCorrelation(DetI, WeightI, WeightJ,
+            this->correlation.TwoDiffCorrelationAB(DetI, WeightI, WeightJ,
                                 helper.SinglesAlphaCrAnSM[j], helper.SinglesBetaCrAnSM[k],
                                 helper.SinglesAlphaCrAnSM[j + helper.size_single_alpha], helper.SinglesBetaCrAnSM[k + helper.size_single_beta]);
         }
@@ -363,7 +363,7 @@ public:
                     size_t ketIdx = (ja - helper.ketAlphaStart) * (helper.ketBetaEnd - helper.ketBetaStart)
                                     + jb - helper.ketBetaStart;
                     ElemT WeightJ = this->T[ketIdx];
-                    this->correlation.TwoDiffCorrelation(DetI, WeightI, WeightJ,
+                    this->correlation.TwoDiffCorrelationAB(DetI, WeightI, WeightJ,
                                         helper.SinglesAlphaCrAnSM[j], helper.SinglesBetaCrAnSM[k],
                                         helper.SinglesAlphaCrAnSM[j + helper.size_single_alpha], helper.SinglesBetaCrAnSM[k + helper.size_single_beta]);
                 }

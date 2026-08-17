@@ -295,7 +295,7 @@ public:
 				auto [found_b, idxb] = tidxmap.adet_lower_bound(adet_lo, adet_hi, jbst);
 				if (found_b) {
 					uint32_t jdet = tidxmap.AdetToDetSM[idxb];
-					this->correlation.TwoDiffCorrelation(this->det + idet * this->D_size,
+					this->correlation.TwoDiffCorrelationAB(this->det + idet * this->D_size,
 										this->wb[idet], this->twk[jdet],
 											exidx.SinglesAdetCrAnSM[ja],
 											exidx.SinglesBdetCrAnSM[k],

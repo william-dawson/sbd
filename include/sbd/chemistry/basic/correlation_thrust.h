@@ -138,6 +138,38 @@ public:
             sbd::atomic_add(twobody + (sj + 2 * si) * twobody_size + (ob + this->norbs * oa + this->norbs * this->norbs * (oi + this->norbs * oj)), ElemT(-sgn) * Conjugate(WeightI) * WeightJ);
         }
     }
+
+    /**
+        Function for adding two-occupation different contribution
+        for alpha-beta double excitations.
+    */
+    __device__ __host__ void TwoDiffCorrelationAB(const size_t* det,
+                            const ElemT WeightI,
+                            const ElemT WeightJ,
+                            int i_alpha,
+                            int j_beta,
+                            int a_alpha,
+                            int b_beta)
+    {
+        double sgn = 1.0;
+        int I = std::min(i_alpha, j_beta);
+        int J = std::max(i_alpha, j_beta);
+        int A = std::min(a_alpha, b_beta);
+        int B = std::max(a_alpha, b_beta);
+        this->parity(det, std::min(I, A), std::max(I, A), sgn);
+        this->parity(det, std::min(J, B), std::max(J, B), sgn);
+        if (A > J || B < I)
+            sgn *= -1.0;
+        if ((i_alpha < j_beta) != (a_alpha < b_beta))
+            sgn *= -1.0;
+        int oi = i_alpha / 2;
+        int oj = j_beta / 2;
+        int oa = a_alpha / 2;
+        int ob = b_beta / 2;
+
+        sbd::atomic_add(twobody + 2 * twobody_size + (oa + this->norbs * ob + this->norbs * this->norbs * (oi + this->norbs * oj)), ElemT(sgn) * Conjugate(WeightI) * WeightJ);
+        sbd::atomic_add(twobody + 1 * twobody_size + (ob + this->norbs * oa + this->norbs * this->norbs * (oj + this->norbs * oi)), ElemT(sgn) * Conjugate(WeightI) * WeightJ);
+    }
 };
 
 }

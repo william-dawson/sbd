@@ -176,12 +176,12 @@ namespace sbd {
 		  if( idxb < end_idx ) {
 		    if( tidxmap.AdetToBdetSM[jast][idxb] != jbst ) continue;
 		    size_t jdet = tidxmap.AdetToDetSM[jast][idxb];
-		    TwoDiffCorrelation(det[idet],w[idet],tw[jdet],bit_length,norb,
-				       exidx[task].SinglesAdetCrAnSM[ia][2*ja+0],
-				       exidx[task].SinglesBdetCrAnSM[ibst][2*k+0],
-				       exidx[task].SinglesAdetCrAnSM[ia][2*ja+1],
-				       exidx[task].SinglesBdetCrAnSM[ibst][2*k+1],
-				       onebody_t[thread_id],twobody_t[thread_id]);
+		    TwoDiffCorrelationAB(det[idet],w[idet],tw[jdet],bit_length,norb,
+ 				       exidx[task].SinglesAdetCrAnSM[ia][2*ja+0],
+ 				       exidx[task].SinglesBdetCrAnSM[ibst][2*k+0],
+ 				       exidx[task].SinglesAdetCrAnSM[ia][2*ja+1],
+ 				       exidx[task].SinglesBdetCrAnSM[ibst][2*k+1],
+ 				       onebody_t[thread_id],twobody_t[thread_id]);
 		      /*
 		      CorrelationTermAddition(det[idet],tdet[jdet],w[idet],tw[jdet],
 					      bit_length,norb,c,d,

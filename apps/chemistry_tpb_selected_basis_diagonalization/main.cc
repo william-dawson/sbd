@@ -272,13 +272,30 @@ int main(int argc, char * argv[]) {
       sbd::SetupIntegrals(fcidump,L,N,I0,I1,I2);
       zerobody = I0;
 
+      const bool spin_resolved = (sbd_data.do_rdm == 2);
+
       auto time_start_dump = std::chrono::high_resolution_clock::now();
-      std::ofstream ofs_one("1pRDM.txt");
-      ofs_one.precision(16);
-      for(int io=0; io < L; io++) {
-	for(int jo=0; jo < L; jo++) {
-	  ofs_one << io << " " << jo << " " << one_p_rdm[0][io+L*jo]+one_p_rdm[1][io+L*jo] << std::endl;
-	  onebody += I1.Value(2*io,2*jo) * (one_p_rdm[0][io+L*jo] + one_p_rdm[1][io+L*jo]);
+
+      if( spin_resolved ) {
+	std::ofstream ofs_one_a("1pRDM_alpha.txt");
+	std::ofstream ofs_one_b("1pRDM_beta.txt");
+	ofs_one_a.precision(16);
+	ofs_one_b.precision(16);
+	for(int io=0; io < L; io++) {
+	  for(int jo=0; jo < L; jo++) {
+	    ofs_one_a << io << " " << jo << " " << one_p_rdm[0][io+L*jo] << std::endl;
+	    ofs_one_b << io << " " << jo << " " << one_p_rdm[1][io+L*jo] << std::endl;
+	    onebody += I1.Value(2*io,2*jo) * (one_p_rdm[0][io+L*jo] + one_p_rdm[1][io+L*jo]);
+	  }
+	}
+      } else {
+	std::ofstream ofs_one("1pRDM.txt");
+	ofs_one.precision(16);
+	for(int io=0; io < L; io++) {
+	  for(int jo=0; jo < L; jo++) {
+	    ofs_one << io << " " << jo << " " << one_p_rdm[0][io+L*jo]+one_p_rdm[1][io+L*jo] << std::endl;
+	    onebody += I1.Value(2*io,2*jo) * (one_p_rdm[0][io+L*jo] + one_p_rdm[1][io+L*jo]);
+	  }
 	}
       }
       auto time_end_dump = std::chrono::high_resolution_clock::now();
@@ -286,21 +303,50 @@ int main(int argc, char * argv[]) {
       double elapsed_dump = 0.000001 * elapsed_dump_count;
       std::cout << " Elapse time for dumping one-particle rdm = " << elapsed_dump << std::endl;
       time_start_dump = std::chrono::high_resolution_clock::now();
-      std::ofstream ofs_two("2pRDM.txt");
-      ofs_two.precision(16);
-      for(int io=0; io < L; io++) {
-	for(int jo=0; jo < L; jo++) {
-	  for(int ia=0; ia < L; ia++) {
-	    for(int ja=0; ja < L; ja++) {
-	      ofs_two << io << " " << jo << " "
-		      << ia << " " << ja << " "
-		      << two_p_rdm[0][io+L*jo+L*L*(ia+L*ja)] + two_p_rdm[1][io+L*jo+L*L*(ia+L*ja)]
-		       + two_p_rdm[2][io+L*jo+L*L*(ia+L*ja)] + two_p_rdm[3][io+L*jo+L*L*(ia+L*ja)]
-		      << std::endl;
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[0][io+L*jo+L*L*ia+L*L*L*ja];
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[1][io+L*jo+L*L*ia+L*L*L*ja];
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[2][io+L*jo+L*L*ia+L*L*L*ja];
-	      twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[3][io+L*jo+L*L*ia+L*L*L*ja];
+
+      if( spin_resolved ) {
+	std::ofstream ofs_two_aa("2pRDM_aaaa.txt");
+	std::ofstream ofs_two_ab("2pRDM_aabb.txt");
+	std::ofstream ofs_two_ba("2pRDM_bbaa.txt");
+	std::ofstream ofs_two_bb("2pRDM_bbbb.txt");
+	ofs_two_aa.precision(16);
+	ofs_two_ab.precision(16);
+	ofs_two_ba.precision(16);
+	ofs_two_bb.precision(16);
+	for(int io=0; io < L; io++) {
+	  for(int jo=0; jo < L; jo++) {
+	    for(int ia=0; ia < L; ia++) {
+	      for(int ja=0; ja < L; ja++) {
+		const size_t idx = io+L*jo+L*L*(ia+L*ja);
+		ofs_two_aa << io << " " << jo << " " << ia << " " << ja << " " << two_p_rdm[0][idx] << std::endl;
+		ofs_two_ba << io << " " << jo << " " << ia << " " << ja << " " << two_p_rdm[1][idx] << std::endl;
+		ofs_two_ab << io << " " << jo << " " << ia << " " << ja << " " << two_p_rdm[2][idx] << std::endl;
+		ofs_two_bb << io << " " << jo << " " << ia << " " << ja << " " << two_p_rdm[3][idx] << std::endl;
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[0][io+L*jo+L*L*ia+L*L*L*ja];
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[1][io+L*jo+L*L*ia+L*L*L*ja];
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[2][io+L*jo+L*L*ia+L*L*L*ja];
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[3][io+L*jo+L*L*ia+L*L*L*ja];
+	      }
+	    }
+	  }
+	}
+      } else {
+	std::ofstream ofs_two("2pRDM.txt");
+	ofs_two.precision(16);
+	for(int io=0; io < L; io++) {
+	  for(int jo=0; jo < L; jo++) {
+	    for(int ia=0; ia < L; ia++) {
+	      for(int ja=0; ja < L; ja++) {
+		ofs_two << io << " " << jo << " "
+			<< ia << " " << ja << " "
+			<< two_p_rdm[0][io+L*jo+L*L*(ia+L*ja)] + two_p_rdm[1][io+L*jo+L*L*(ia+L*ja)]
+			 + two_p_rdm[2][io+L*jo+L*L*(ia+L*ja)] + two_p_rdm[3][io+L*jo+L*L*(ia+L*ja)]
+			<< std::endl;
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[0][io+L*jo+L*L*ia+L*L*L*ja];
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[1][io+L*jo+L*L*ia+L*L*L*ja];
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[2][io+L*jo+L*L*ia+L*L*L*ja];
+		twobody += 0.5 * I2.Value(2*io,2*ia,2*jo,2*ja) * two_p_rdm[3][io+L*jo+L*L*ia+L*L*L*ja];
+	      }
 	    }
 	  }
 	}

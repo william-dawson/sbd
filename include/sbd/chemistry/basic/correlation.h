@@ -242,6 +242,45 @@ namespace sbd {
 
   }
 
+  /**
+     Function for adding two-occupation different contribution
+     for alpha-beta double excitations.  Unlike TwoDiffCorrelation,
+     this preserves the original alpha/beta assignment instead of
+     sorting by spin-orbital index, which would mix spin channels.
+  */
+  template <typename ElemT>
+  void TwoDiffCorrelationAB(const std::vector<size_t> & DetI,
+			  const ElemT WeightI,
+			  const ElemT WeightJ,
+			  const size_t bit_length,
+			  const size_t norb,
+			  int i_alpha,
+			  int j_beta,
+			  int a_alpha,
+			  int b_beta,
+			  std::vector<std::vector<ElemT>> & onebody,
+			  std::vector<std::vector<ElemT>> & twobody) {
+    double sgn = 1.0;
+    int I = std::min(i_alpha, j_beta);
+    int J = std::max(i_alpha, j_beta);
+    int A = std::min(a_alpha, b_beta);
+    int B = std::max(a_alpha, b_beta);
+    parity(DetI,bit_length,std::min(I,A),std::max(I,A),sgn);
+    parity(DetI,bit_length,std::min(J,B),std::max(J,B),sgn);
+    if( A > J || B < I ) sgn *= -1.0;
+    if( (i_alpha < j_beta) != (a_alpha < b_beta) ) sgn *= -1.0;
+    int oi = i_alpha / 2;
+    int oj = j_beta / 2;
+    int oa = a_alpha / 2;
+    int ob = b_beta / 2;
+
+#pragma omp atomic update
+    twobody[2][oa+norb*ob+norb*norb*(oi+norb*oj)] += ElemT(sgn) * Conjugate(WeightI) * WeightJ;
+#pragma omp atomic update
+    twobody[1][ob+norb*oa+norb*norb*(oj+norb*oi)] += ElemT(sgn) * Conjugate(WeightI) * WeightJ;
+
+  }
+
 #ifdef USE_OMP_OFFLOAD
 #pragma omp declare target
   template <typename ElemT>
@@ -288,6 +327,45 @@ namespace sbd {
 #pragma omp atomic update
       twoBody[(sj+2*si)*norb4 + ob+norb*oa+norb*norb*(oi+norb*oj)] += ElemT(-sgn) * Conjugate(WeightI) * WeightJ;
     }
+
+  }
+#pragma omp end declare target
+#endif
+
+#ifdef USE_OMP_OFFLOAD
+#pragma omp declare target
+  template <typename ElemT>
+  void TwoDiffCorrelationAB(const size_t * DetI,
+                          const ElemT WeightI,
+                          const ElemT WeightJ,
+                          const size_t bit_length,
+                          const size_t norb,
+                          int i_alpha,
+                          int j_beta,
+                          int a_alpha,
+                          int b_beta,
+                          ElemT * oneBody,
+                          ElemT * twoBody) {
+    size_t norb2 = norb * norb;
+    size_t norb4 = norb2 * norb2;
+    double sgn = 1.0;
+    int I = std::min(i_alpha, j_beta);
+    int J = std::max(i_alpha, j_beta);
+    int A = std::min(a_alpha, b_beta);
+    int B = std::max(a_alpha, b_beta);
+    parity_device(DetI,bit_length,std::min(I,A),std::max(I,A),sgn);
+    parity_device(DetI,bit_length,std::min(J,B),std::max(J,B),sgn);
+    if( A > J || B < I ) sgn *= -1.0;
+    if( (i_alpha < j_beta) != (a_alpha < b_beta) ) sgn *= -1.0;
+    int oi = i_alpha / 2;
+    int oj = j_beta / 2;
+    int oa = a_alpha / 2;
+    int ob = b_beta / 2;
+
+#pragma omp atomic update
+    twoBody[2*norb4 + oa+norb*ob+norb*norb*(oi+norb*oj)] += ElemT(sgn) * Conjugate(WeightI) * WeightJ;
+#pragma omp atomic update
+    twoBody[1*norb4 + ob+norb*oa+norb*norb*(oj+norb*oi)] += ElemT(sgn) * Conjugate(WeightI) * WeightJ;
 
   }
 #pragma omp end declare target
