@@ -327,7 +327,7 @@ namespace sbd {
                     int an = SinglesBetaCrAn_ptr[2*k + 0];
                     int bn = SinglesAlphaCrAn_ptr[2*j + 1];
                     int cn = SinglesBetaCrAn_ptr[2*k + 1];
-		    TwoDiffCorrelationAB(DetI, W_ptr[braIdx], T_ptr[ketIdx], bit_length, norb, cr, an, bn, cn, oneBody, twoBody);
+		    TwoDiffCorrelation(DetI, W_ptr[braIdx], T_ptr[ketIdx], bit_length, norb, cr, an, bn, cn, oneBody, twoBody);
 		  }
 		}
 		
@@ -594,7 +594,7 @@ namespace sbd {
 		    size_t jb = helper[task].SinglesFromBetaSM[ib-helper[task].braBetaStart][k];
 		    size_t ketIdx = (ja-helper[task].ketAlphaStart)*ketBetaSize
 		                    +jb-helper[task].ketBetaStart;
-		    TwoDiffCorrelationAB(DetI,W[braIdx],T[ketIdx],bit_length,norb,
+		    TwoDiffCorrelation(DetI,W[braIdx],T[ketIdx],bit_length,norb,
  				       helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+0],
  				       helper[task].SinglesBetaCrAnSM[ib-helper[task].braBetaStart][2*k+0],
  				       helper[task].SinglesAlphaCrAnSM[ia-helper[task].braAlphaStart][2*j+1],
