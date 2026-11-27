@@ -30,6 +30,8 @@ fewer than 2^31 strings per set.
 
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
+#include <thrust/sequence.h>
+#include <thrust/sort.h>
 
 namespace sbd {
 
@@ -283,7 +285,7 @@ __global__ void gather_dbt_kernel(SBD_GATHER_PARAMS_T, size_t nB, const uint32_t
 // integral row (ij|.), so the per-thread beta loop reads shared memory only. Each thread carries
 // SBD_GATHER_TILE_ROWS bras so the staging cost is amortised over blockDim * R bras per pass.
 __global__ void __launch_bounds__(SBD_GATHER_TILE_BLOCK_SIZE, SBD_GATHER_TILE_MIN_BLOCKS_PER_SM)
-gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t *listOff,
+gather_ab_smem_kernel(size_t rank, size_t nrank, const uint32_t *permB,
                                       uint32_t bA0, uint32_t bA1, uint32_t bB0, uint32_t bB1, uint32_t kA0,
                                       uint32_t kA1, uint32_t kB0, uint32_t kB1, size_t blkB, size_t kS,
                                       const double *T, double *Wb, size_t nA, const uint64_t *Sa,
@@ -295,8 +297,7 @@ gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uin
   double *sG = sm + kS;
   const uint32_t ia = bA0 + uint32_t(rank) + uint32_t(blockIdx.x) * uint32_t(nrank);
   if (ia >= bA1) return;
-  const uint32_t lo = list ? listOff[ia] : 0;
-  const uint32_t nbra = list ? (listOff[ia + 1] - lo) : uint32_t(blkB);
+  const uint32_t nbra = uint32_t(blkB);
   uint32_t xa0 = offA[ia], xa1 = offA[ia + 1];
   if (kA0 != 0 || kA1 < nA) { xa0 = gather_lower_nb(nbA, xa0, xa1, kA0); xa1 = gather_lower_nb(nbA, xa0, xa1, kA1); }
   const uint32_t per = blockDim.x * SBD_GATHER_TILE_ROWS;
@@ -309,10 +310,7 @@ gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uin
       acc[r] = 0.0; xb0[r] = 0; xb1[r] = 0; par[r] = 0; ibr[r] = 0; base[r] = 0;
       bool valid = c < nbra;
       uint32_t ib = 0;
-      if (valid) {
-        ib = list ? uint32_t(list[lo + c]) : bB0 + c;
-        valid = ib >= bB0 && ib < bB1;
-      }
+      if (valid) ib = permB[c];   // bras in order of increasing degree: lanes of a warp then run equally long inner loops
       if (valid) {
         ibr[r] = ib;
         xb0[r] = offB[ib]; xb1[r] = offB[ib + 1]; base[r] = xb0[r];
@@ -339,7 +337,7 @@ gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uin
         const uint32_t sgnA = sgn0 ^ par[r];
         double a = 0.0;
         for (uint32_t y = xb0[r]; y < xb1[r]; ++y) {
-          const uint2 eb = ellB[size_t(y - base[r]) * nB + ibr[r]];
+          const uint2 eb = ellB[size_t(y - base[r]) * blkB + (c0 + threadIdx.x + uint32_t(r) * blockDim.x)];
           const double tv = sT[eb.x - kB0];  // no zero test: both operands are in shared memory and a divergent branch costs more than the multiply
           const double v = sG[eb.y & 0x7fffffffu];
           a += (sgnA ^ (eb.y >> 31)) ? -v * tv : v * tv;
@@ -403,6 +401,19 @@ __global__ void gather_i1_check(size_t norb, I1T I1, double *maxdiff) {
   const size_t a = k / norb, i = k % norb;
   const double d = I1.Value(int(2 * a), int(2 * i)) - I1.Value(int(2 * a + 1), int(2 * i + 1));
   if (d != 0.0) maxdiff[0] = 1.0;
+}
+
+struct GatherDegree {
+  const uint32_t *off;
+  __host__ __device__ uint32_t operator()(uint32_t ib) const { return off[ib + 1] - off[ib]; }
+};
+
+// ELLPACK copy of the single-excitation lists with the bras in sorted order: entry k of the bra at sorted position c lives at [k * m + c]
+__global__ void gather_sorted_ell_fill(uint32_t m, const uint32_t *perm, const uint32_t *off, const uint2 *nb, uint2 *out) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= m) return;
+  const uint32_t ib = perm[c], x0 = off[ib], d = off[ib + 1] - x0;
+  for (uint32_t k = 0; k < d; ++k) out[size_t(k) * m + c] = nb[x0 + k];
 }
 
 // ---- host-side tables ---------------------------------------------------------------------------
@@ -518,6 +529,32 @@ public:
   thrust::device_vector<double> Tt;               // transposed ket block for the beta terms
   bool has_list = false;
   int smem_limit = 200 * 1024;                    // dynamic shared memory the tile kernel may request
+  struct SortedBras {                             // beta bras of one rank's block ordered by degree, with their ELLPACK table
+    uint32_t b0 = 0, b1 = 0;
+    thrust::device_vector<uint32_t> perm;
+    thrust::device_vector<uint32_t> ell;          // 2 words per entry
+  };
+  std::vector<SortedBras> sorted_;
+
+  const SortedBras &sorted_bras(const GatherSet &SB, uint32_t b0, uint32_t b1) {
+    for (const auto &e : sorted_)
+      if (e.b0 == b0 && e.b1 == b1) return e;
+    sorted_.emplace_back();
+    SortedBras &e = sorted_.back();
+    e.b0 = b0; e.b1 = b1;
+    const uint32_t m = b1 - b0;
+    e.perm.resize(std::max<uint32_t>(m, 1));
+    thrust::device_vector<uint32_t> key(std::max<uint32_t>(m, 1));
+    thrust::sequence(e.perm.begin(), e.perm.begin() + m, b0);
+    thrust::transform(thrust::device, e.perm.begin(), e.perm.begin() + m, key.begin(), GatherDegree{SB.offp()});
+    thrust::stable_sort_by_key(thrust::device, key.begin(), key.begin() + m, e.perm.begin());
+    const uint32_t K = m ? uint32_t(key[m - 1]) : 0;
+    e.ell.assign(std::max<size_t>(2 * size_t(K) * m, 2), 0);
+    if (m) gather_sorted_ell_fill<<<(m + 127) / 128, 128>>>(m, thrust::raw_pointer_cast(e.perm.data()), SB.offp(), SB.nbp(),
+                                                            reinterpret_cast<uint2 *>(thrust::raw_pointer_cast(e.ell.data())));
+    cudaDeviceSynchronize();
+    return e;
+  }
   const double *I2pk = nullptr;
   size_t norb_ = 0;
 
@@ -587,10 +624,11 @@ public:
         const size_t iaN = blkA, cnt = iaN > size_t(rank) ? (iaN - rank + size - 1) / size : 0;
         if (cnt == 0) return true;
         cudaFuncSetAttribute(gather_ab_smem_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-        gather_ab_smem_kernel<<<dim3(cnt), SBD_GATHER_TILE_BLOCK_SIZE, smem>>>(size_t(rank), size_t(size), lp,
-            has_list ? thrust::raw_pointer_cast(list_off.data()) : nullptr, r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1,
+        const SortedBras &sb = sorted_bras(SB, r.bB0, r.bB1);
+        gather_ab_smem_kernel<<<dim3(cnt), SBD_GATHER_TILE_BLOCK_SIZE, smem>>>(size_t(rank), size_t(size),
+            thrust::raw_pointer_cast(sb.perm.data()), r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1,
             r.kB0, r.kB1, blkB, kS, Tp, Wp, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(), SB.offp(),
-            SB.nbp(), SB.ellp(), I2pk, npair);
+            SB.nbp(), reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(sb.ell.data())), I2pk, npair);
         cudaDeviceSynchronize();
         return true;
       }
