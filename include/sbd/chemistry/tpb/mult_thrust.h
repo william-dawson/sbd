@@ -12,6 +12,7 @@
 
 #ifdef SBD_USE_NCCL
 #include <nccl.h>
+#include "sbd/chemistry/tpb/phase_timer.h"
 #endif
 
 #include "sbd/framework/nvtx.h"
@@ -1444,6 +1445,7 @@ void MultTPBThrust<ElemT>::run(
         slide_buf_ready = true;
     }
 
+    PhaseTimer::begin(1);
     auto time_copy_start = std::chrono::high_resolution_clock::now();
     if (helper.size() != 0) {
         if (mpi_size_b > 1) {
@@ -1465,6 +1467,7 @@ void MultTPBThrust<ElemT>::run(
         }
     }
 
+    PhaseTimer::mark(1, 8);
     double time_slid = 0.0;
     for (size_t task = 0; task < helper.size(); task++) {
         SBD_NVTX_RANGE_COLOR("for (size_t task ...", __LINE__ + task);
@@ -1523,6 +1526,7 @@ void MultTPBThrust<ElemT>::run(
             }
         }
 
+        PhaseTimer::mark(1, 9);
         braAlphaSize = helper[task].braAlphaEnd - helper[task].braAlphaStart;
         braBetaSize = helper[task].braBetaEnd - helper[task].braBetaStart;
 
@@ -1722,6 +1726,7 @@ void MultTPBThrust<ElemT>::run(
         auto time_task_count = std::chrono::duration_cast<std::chrono::microseconds>(time_task_end - time_task_start).count();
         std::cout << "     time for task " << task << " [" << helper[task].taskType << "] : " << 1.0e-6 * time_task_count << std::endl;
 #endif
+        PhaseTimer::mark(1, 11 + (int)helper[task].taskType);
     } // end for(size_t task=0; task < helper.size(); task++)
 
     auto time_mult_end = std::chrono::high_resolution_clock::now();
@@ -1739,6 +1744,7 @@ void MultTPBThrust<ElemT>::run(
         MpiAllreduce(Wb, MPI_SUM, this->h_comm_);
     }
 #endif
+    PhaseTimer::mark(1, 10);
     auto time_comm_end = std::chrono::high_resolution_clock::now();
 
 #ifdef SBD_DEBUG_MULT

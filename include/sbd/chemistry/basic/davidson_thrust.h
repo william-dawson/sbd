@@ -22,6 +22,7 @@
 #include "sbd/framework/thrust_kernels.h"
 #include "sbd/framework/dm_vector.h"
 #include "sbd/chemistry/basic/subspace_thrust.h"
+#include "sbd/chemistry/tpb/phase_timer.h"
 
 namespace sbd
 {
@@ -200,7 +201,9 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
             SBD_NVTX_RANGE_COLOR("for (int ib ...", __LINE__ + ib);
             auto step_start = std::chrono::high_resolution_clock::now();
 
+            PhaseTimer::begin(0);
             smult.zero(C[ib], HC[ib]);
+            PhaseTimer::mark(0, 0);
 
             for (int jb = 0; jb <= ib; jb++) {
                 InnerProduct(C[jb], HC[ib], H[jb + nb * ib], mult.b_comm());
@@ -212,11 +215,13 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
                 }
             }
 
+PhaseTimer::mark(0, 1);
 #ifdef SBD_NO_LAPACK
             hp_numeric::JacobiHeev(ib + 1, U, nb, E);
 #else
             hp_numeric::MatHeev(jobz, uplo, ib + 1, U, nb, E);
 #endif
+            PhaseTimer::mark(0, 2);
 
             {
                 SBD_NVTX_RANGE_COLOR("thrust::transform", __LINE__);
@@ -252,6 +257,7 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
                 thrust::transform(policy, W_dev.begin(), W_dev.end(), R.begin(), R.begin(), AXPY_kernel<ElemT>(E[0]));
             }
             Space::sync();
+            PhaseTimer::mark(0, 3);
 
             /**
                  Patch for stability on Fugaku
@@ -293,10 +299,12 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
             }
             // #endif
 
+            PhaseTimer::mark(0, 4);
             RealT norm_W;
             RealT norm_R;
             Normalize(W_dev, norm_W, mult.b_comm(), mpi_size_b);
             Normalize(R, norm_R, mult.b_comm(), mpi_size_b);
+            PhaseTimer::mark(0, 5);
             // std::cout << "  norm_W = " << norm_W << " , norm_R = " << norm_R << std::endl;
 
 #ifdef SBD_DEBUG_DAVIDSON
@@ -350,6 +358,7 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
 
                 RealT norm_C;
                 Normalize(C[ib + 1], norm_C, mult.b_comm(), mpi_size_b);
+                PhaseTimer::mark(0, 6);
             }
 
             auto step_end = std::chrono::high_resolution_clock::now();
@@ -370,6 +379,7 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
                 MPI_Bcast(&predicted_next_end, 1, MPI_DOUBLE, 0, mult.t_comm());
             }
             MPI_Bcast(&predicted_next_end, 1, MPI_DOUBLE, 0, mult.h_comm());
+            PhaseTimer::mark(0, 7);
 
             if (predicted_next_end > max_time) {
                 do_continue = false;
@@ -388,6 +398,7 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
 
     // copyout W
     thrust::copy_n(W_dev.begin(), W.size(), W.begin());
+    PhaseTimer::report();
 
     free(H);
     free(U);
