@@ -66,9 +66,18 @@ void GetTotalD_Thrust(const thrust::device_vector<ElemT> & hii,
         MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
         {
             SBD_NVTX_RANGE_COLOR("MPI_Allreduce", 0);
+#ifdef SBD_DIAG_MPI_DEVICE_BUFFERS
+            // device pointers straight into MPI_Allreduce: gives a wrong total diagonal across nodes with the nvhpc 26.11 HPC-X
             MPI_Allreduce((ElemT*)thrust::raw_pointer_cast(hii.data()),
                           (ElemT*)thrust::raw_pointer_cast(dii.data()),
                           size_d, DataT, MPI_SUM, h_comm);
+#else
+            // once per solve: stage through host memory so the collective never sees a device pointer
+            std::vector<ElemT> h_in(size_d), h_out(size_d);
+            cudaMemcpy(h_in.data(), thrust::raw_pointer_cast(hii.data()), size_d * sizeof(ElemT), cudaMemcpyDeviceToHost);
+            MPI_Allreduce(h_in.data(), h_out.data(), size_d, DataT, MPI_SUM, h_comm);
+            cudaMemcpy(thrust::raw_pointer_cast(dii.data()), h_out.data(), size_d * sizeof(ElemT), cudaMemcpyHostToDevice);
+#endif
         }
     }
 }
