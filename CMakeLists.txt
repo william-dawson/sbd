@@ -28,6 +28,7 @@ option(SBD_TRADMODE                    "Traditional (non-Thrust) CPU mode for tp
 option(SBD_USE_NVTX                    "NVTX profiling annotations"                        OFF)
 option(SBD_USE_NCCL                    "Link against NCCL"                                 OFF)
 option(SBD_USE_CUBLAS                  "Link against cuBLAS"                               OFF)
+option(SBD_USE_GATHER_MULT            "Bra-driven gather multiply for the TPB Thrust path" OFF)
 option(SBD_USE_RANK_DISTRIBUTION       "Enable rank distribution"                          OFF)
 option(SBD_USE_BLOCK_RANK_DISTRIBUTION "Enable block rank distribution"                    OFF)
 option(SBD_REORDER_INDEX_ARRAY         "Enable index array reordering"                     ON)
@@ -92,6 +93,7 @@ function(sbd_configure_diag target)
       $<$<BOOL:${SBD_THRUST_SAFE_MPI_ALLREDUCE}>:SBD_THRUST_SAFE_MPI_ALLREDUCE>
       $<$<BOOL:${SBD_USE_NVTX}>:SBD_USE_NVTX>
       $<$<BOOL:${SBD_USE_NCCL}>:SBD_USE_NCCL>
+      $<$<BOOL:${SBD_USE_GATHER_MULT}>:SBD_USE_GATHER_MULT>
       $<$<BOOL:${SBD_USE_CUBLAS}>:SBD_USE_CUBLAS>
       $<$<BOOL:${SBD_USE_THRUST_NOSYNC}>:SBD_USE_THRUST_NOSYNC>
     )

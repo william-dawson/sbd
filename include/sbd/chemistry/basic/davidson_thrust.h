@@ -22,7 +22,6 @@
 #include "sbd/framework/thrust_kernels.h"
 #include "sbd/framework/dm_vector.h"
 #include "sbd/chemistry/basic/subspace_thrust.h"
-#include "sbd/chemistry/tpb/phase_timer.h"
 
 namespace sbd
 {
@@ -66,18 +65,12 @@ void GetTotalD_Thrust(const thrust::device_vector<ElemT> & hii,
         MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
         {
             SBD_NVTX_RANGE_COLOR("MPI_Allreduce", 0);
-#ifdef SBD_DIAG_MPI_DEVICE_BUFFERS
-            // device pointers straight into MPI_Allreduce: gives a wrong total diagonal across nodes with the nvhpc 26.11 HPC-X
-            MPI_Allreduce((ElemT*)thrust::raw_pointer_cast(hii.data()),
-                          (ElemT*)thrust::raw_pointer_cast(dii.data()),
-                          size_d, DataT, MPI_SUM, h_comm);
-#else
-            // once per solve: stage through host memory so the collective never sees a device pointer
+            // Once per solve, through host memory: with device pointers the nvhpc 26.11 HPC-X
+            // (UCC collectives) returns without writing the receive buffer across nodes.
             std::vector<ElemT> h_in(size_d), h_out(size_d);
             cudaMemcpy(h_in.data(), thrust::raw_pointer_cast(hii.data()), size_d * sizeof(ElemT), cudaMemcpyDeviceToHost);
             MPI_Allreduce(h_in.data(), h_out.data(), size_d, DataT, MPI_SUM, h_comm);
             cudaMemcpy(thrust::raw_pointer_cast(dii.data()), h_out.data(), size_d * sizeof(ElemT), cudaMemcpyHostToDevice);
-#endif
         }
     }
 }
@@ -210,9 +203,7 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
             SBD_NVTX_RANGE_COLOR("for (int ib ...", __LINE__ + ib);
             auto step_start = std::chrono::high_resolution_clock::now();
 
-            PhaseTimer::begin(0);
             smult.zero(C[ib], HC[ib]);
-            PhaseTimer::mark(0, 0);
 
             for (int jb = 0; jb <= ib; jb++) {
                 InnerProduct(C[jb], HC[ib], H[jb + nb * ib], mult.b_comm());
@@ -224,13 +215,11 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
                 }
             }
 
-PhaseTimer::mark(0, 1);
 #ifdef SBD_NO_LAPACK
             hp_numeric::JacobiHeev(ib + 1, U, nb, E);
 #else
             hp_numeric::MatHeev(jobz, uplo, ib + 1, U, nb, E);
 #endif
-            PhaseTimer::mark(0, 2);
 
             {
                 SBD_NVTX_RANGE_COLOR("thrust::transform", __LINE__);
@@ -266,7 +255,6 @@ PhaseTimer::mark(0, 1);
                 thrust::transform(policy, W_dev.begin(), W_dev.end(), R.begin(), R.begin(), AXPY_kernel<ElemT>(E[0]));
             }
             Space::sync();
-            PhaseTimer::mark(0, 3);
 
             /**
                  Patch for stability on Fugaku
@@ -308,12 +296,10 @@ PhaseTimer::mark(0, 1);
             }
             // #endif
 
-            PhaseTimer::mark(0, 4);
             RealT norm_W;
             RealT norm_R;
             Normalize(W_dev, norm_W, mult.b_comm(), mpi_size_b);
             Normalize(R, norm_R, mult.b_comm(), mpi_size_b);
-            PhaseTimer::mark(0, 5);
             // std::cout << "  norm_W = " << norm_W << " , norm_R = " << norm_R << std::endl;
 
 #ifdef SBD_DEBUG_DAVIDSON
@@ -367,7 +353,6 @@ PhaseTimer::mark(0, 1);
 
                 RealT norm_C;
                 Normalize(C[ib + 1], norm_C, mult.b_comm(), mpi_size_b);
-                PhaseTimer::mark(0, 6);
             }
 
             auto step_end = std::chrono::high_resolution_clock::now();
@@ -388,7 +373,6 @@ PhaseTimer::mark(0, 1);
                 MPI_Bcast(&predicted_next_end, 1, MPI_DOUBLE, 0, mult.t_comm());
             }
             MPI_Bcast(&predicted_next_end, 1, MPI_DOUBLE, 0, mult.h_comm());
-            PhaseTimer::mark(0, 7);
 
             if (predicted_next_end > max_time) {
                 do_continue = false;
@@ -407,7 +391,6 @@ PhaseTimer::mark(0, 1);
 
     // copyout W
     thrust::copy_n(W_dev.begin(), W.size(), W.begin());
-    PhaseTimer::report();
 
     free(H);
     free(U);

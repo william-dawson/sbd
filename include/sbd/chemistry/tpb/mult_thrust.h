@@ -12,10 +12,13 @@
 
 #ifdef SBD_USE_NCCL
 #include <nccl.h>
-#include "sbd/chemistry/tpb/phase_timer.h"
 #endif
 
 #include "sbd/framework/nvtx.h"
+
+#ifdef SBD_USE_GATHER_MULT
+#include "sbd/chemistry/tpb/mult_gather_thrust.h"
+#endif
 
 // per thread DetI, DetJ storage size (1GB max)
 #define MAX_DET_SIZE 134217728
@@ -65,8 +68,6 @@ static_assert(SBD_TPB_MIN_BLOCKS_PER_SM >= 1 &&
 //
 // Original non-default ordering (k outer, j inner) was non-coalesced with stride
 // ~braBetaSize between adjacent threads. Replaced unconditionally.
-
-#include "gather.h"
 
 namespace sbd
 {
@@ -157,22 +158,28 @@ public:
     std::vector<TaskHelpersThrust<ElemT>> helper;
     bool use_precalculated_dets = true;
     bool collapse_loop = true;
-    // Sector-support bitmap (one bit per product determinant, single-rank only) and the
-    // SBD_TUNE_MODE bit mask; both set by SectorProjectedTPB, inert (0/nullptr) otherwise.
-    const uint64_t *support_bits_ = nullptr;
-    int tune_mode_ = 0;
-    // Bra-driven gather kernels (gather.h). SBD_TUNE_MODE bit 3+term enables term 0 alpha-beta,
-    // 1 single-alpha, 2 double-alpha, 3 single-beta, 4 double-beta. Falls back to the original
-    // kernels whenever the tables could not be built or the task does not fit.
+#ifdef SBD_USE_GATHER_MULT
+    // Bra-driven gather multiply (mult_gather_thrust.h). It checks its own assumptions when the
+    // tables are built and leaves the kernels below in charge when they do not hold; set
+    // SBD_GATHER_MULT=0 in the environment to switch it off at run time.
     TpbGather gather_;
+    bool gather_enabled_ = false;
+    bool gather_enabled() const { return gather_enabled_ && gather_.ok; }
+    void set_gather_enabled(bool on) { gather_enabled_ = on; }
+    // Restrict the gather multiply to the listed bras (ascending, ia << 32 | ib): valid when the
+    // input is zero and the output is discarded outside the list.
+    void set_live_determinants(const std::vector<uint64_t> &bras) { if (gather_.ok) gather_.set_live_determinants(bras); }
     bool gather_apply(int term, size_t task, const thrust::device_vector<ElemT> &T,
                       thrust::device_vector<ElemT> &W, int rank_h, int size_h) {
-        if (!((tune_mode_ >> (term + 3)) & 1) || !gather_.ok) return false;
+        if (!gather_enabled()) return false;
         const auto &h = helper[task];
-        GatherRange r{uint32_t(h.braAlphaStart), uint32_t(h.braAlphaEnd), uint32_t(h.braBetaStart), uint32_t(h.braBetaEnd),
-                      uint32_t(h.ketAlphaStart), uint32_t(h.ketAlphaEnd), uint32_t(h.ketBetaStart), uint32_t(h.ketBetaEnd)};
+        const GatherRange r{uint32_t(h.braAlphaStart), uint32_t(h.braAlphaEnd), uint32_t(h.braBetaStart), uint32_t(h.braBetaEnd),
+                            uint32_t(h.ketAlphaStart), uint32_t(h.ketAlphaEnd), uint32_t(h.ketBetaStart), uint32_t(h.ketBetaEnd)};
         return gather_.apply(term, r, T, W, rank_h, size_h);
     }
+#else
+    bool gather_apply(int, size_t, const thrust::device_vector<ElemT> &, thrust::device_vector<ElemT> &, int, int) { return false; }
+#endif
     int max_memory_gb_for_determinants;
     size_t adet_comm_size;
     size_t bdet_comm_size;
@@ -344,10 +351,11 @@ void MultTPBThrust<ElemT>::Init(
     bdets.resize(this->D_half_size_ * bdets_in.size());
     thrust::copy_n(bdets_in.cflat().data(), bdets.size(), bdets.begin());
 
-    {   // optional gather path
-        const char *tm = std::getenv("SBD_TUNE_MODE");
-        tune_mode_ = tm ? std::atoi(tm) : 0;
-        if (tune_mode_ & 0xF8) {
+#ifdef SBD_USE_GATHER_MULT
+    {   // optional gather path: the strings as bit masks, tables built and validated once
+        const char *env = std::getenv("SBD_GATHER_MULT");
+        gather_enabled_ = !(env && std::atoi(env) == 0);
+        if (gather_enabled_) {
             auto strings = [&](const thrust::device_vector<size_t> &d) {
                 thrust::host_vector<size_t> h = d;
                 std::vector<uint64_t> out(h.size() / this->D_half_size_);
@@ -358,11 +366,11 @@ void MultTPBThrust<ElemT>::Init(
                 }
                 return out;
             };
-            const bool built = gather_.build(strings(adets), strings(bdets), size_t(this->norbs_), I1, I2,
-                                             thrust::raw_pointer_cast(I2_store.data()), tune_mode_);
-            if (!built) tune_mode_ &= ~0xF8;
+            gather_enabled_ = gather_.build(strings(adets), strings(bdets), size_t(this->norbs_), I1, I2,
+                                            thrust::raw_pointer_cast(I2_store.data()));
         }
     }
+#endif
 
     dets_size = 0;
     if (use_precalculated_dets) {
@@ -428,33 +436,6 @@ void MultTPBThrust<ElemT>::Init(
 }
 
 
-
-// V1 tuning helpers. q = i / d, r = i % d without the software 64-bit division:
-// i < 2^53 so (double)i is exact and the reciprocal estimate is off by at most one.
-__device__ __forceinline__ void tpb_divmod(size_t i, size_t d, double rcp, size_t &q, size_t &r)
-{
-    q = static_cast<size_t>(static_cast<double>(i) * rcp);
-    long long rr = static_cast<long long>(i - q * d);
-    if (rr < 0) { --q; rr += static_cast<long long>(d); }
-    else if (static_cast<size_t>(rr) >= d) { ++q; rr -= static_cast<long long>(d); }
-    r = static_cast<size_t>(rr);
-}
-__device__ __forceinline__ bool tpb_bit(const uint64_t *bits, size_t x)
-{
-    return (bits[x >> 6] >> (x & 63)) & 1ULL;
-}
-// The thread-skip / fast-division variants (SBD_TUNE_MODE bits 1, 2, 4) are superseded by the gather path;
-// they stay compiled out unless built with -DSBD_TUNE_V1, so the original kernels run unchanged.
-#ifdef SBD_TUNE_V1
-#define SBD_TUNE_KET_ZERO 1
-#define SBD_TUNE_SUPPORT  2
-#define SBD_TUNE_FASTDIV  4
-#else
-#define SBD_TUNE_KET_ZERO 0
-#define SBD_TUNE_SUPPORT  0
-#define SBD_TUNE_FASTDIV  0
-#endif
-
 template <typename ElemT>
 class MultKernelBase : public DeterminantKernels<ElemT> {
 protected:
@@ -467,8 +448,6 @@ protected:
     size_t* adets;
     size_t* bdets;
     size_t* det_I;
-    const uint64_t* support = nullptr;
-    int tune = 0;
 public:
     // Read by tpb_for_each_n_kernel's __launch_bounds__ and grid calculation.
     static constexpr int BlockSize = SBD_TPB_BLOCK_SIZE;
@@ -489,8 +468,6 @@ public:
 
         adets_size = data.adets_size;
         bdets_size = data.bdets_size;
-        support = data.support_bits_;
-        tune = data.tune_mode_;
     }
 
     MultKernelBase(const MultTPBThrust<ElemT>& data)
@@ -502,8 +479,6 @@ public:
 
         adets_size = data.adets_size;
         bdets_size = data.bdets_size;
-        support = data.support_bits_;
-        tune = data.tune_mode_;
     }
 
     void set_mpi_size(size_t h_rank, size_t h_size)
@@ -571,7 +546,6 @@ class MultAlphaBeta : public MultKernelBase<ElemT>
 {
 protected:
     TaskHelpersThrust<ElemT> helper;
-    double rcp_sb;
 public:
     MultAlphaBeta(const TaskHelpersThrust<ElemT>& h,
                 const thrust::device_vector<ElemT>& v_wb,
@@ -580,15 +554,13 @@ public:
                 ) : MultKernelBase<ElemT>(v_wb, v_t, data)
     {
         helper = h;
-        rcp_sb = helper.size_single_beta ? 1.0 / double(helper.size_single_beta) : 0.0;
     }
 
     __device__ inline void loop_body(size_t i, int64_t& braIdx, ElemT& eij) {
         braIdx = -1;
         eij = 0;
-        size_t j, k;
-        if (this->tune & SBD_TUNE_FASTDIV) tpb_divmod(i, helper.size_single_beta, rcp_sb, j, k);
-        else { j = i / helper.size_single_beta; k = i % helper.size_single_beta; }
+        size_t j = i / helper.size_single_beta;  // 0 .. size_single_alpha-1
+        size_t k = i % helper.size_single_beta;  // 0 .. size_single_beta-1
         if (j >= helper.size_single_alpha) return;
         size_t ia = helper.SinglesFromAlphaBraIndex[j];
         size_t ja = helper.SinglesFromAlphaKetIndex[j];
@@ -599,14 +571,6 @@ public:
 #ifndef SBD_USE_RANK_DISTRIBUTION
         if( (braIdx % this->mpi_size_h) != this->mpi_rank_h ) return;
 #endif
-        ElemT tv = 0;
-        if (this->tune & (SBD_TUNE_KET_ZERO | SBD_TUNE_SUPPORT)) {
-            size_t ketIdx0 = (ja - helper.ketAlphaStart) * (helper.ketBetaEnd - helper.ketBetaStart) + jb - helper.ketBetaStart;
-            if ((this->tune & SBD_TUNE_SUPPORT) && this->support &&
-                !(tpb_bit(this->support, braIdx) && tpb_bit(this->support, ketIdx0))) { braIdx = -1; return; }
-            tv = this->T[ketIdx0];
-            if (tv == 0) { braIdx = -1; return; }
-        }
         size_t* DetI = this->det_I + ((ia - helper.braAlphaStart) * this->bdets_size + ib - helper.braBetaStart) * this->D_size;
         eij = this->TwoExcite(
             DetI,
@@ -614,8 +578,7 @@ public:
             helper.SinglesBetaCrAnSM[k],
             helper.SinglesAlphaCrAnSM[j + helper.size_single_alpha],
             helper.SinglesBetaCrAnSM[k + helper.size_single_beta]);
-        if ((this->tune & (SBD_TUNE_KET_ZERO | SBD_TUNE_SUPPORT)) && eij != 0) eij *= tv;
-        else if (eij != 0) {
+        if (eij != 0) {
             size_t ketIdx = (ja - helper.ketAlphaStart) * (helper.ketBetaEnd - helper.ketBetaStart)
                            + jb - helper.ketBetaStart;
             eij *= this->T[ketIdx];
@@ -912,8 +875,6 @@ class MultUnified : public MultKernelBase<ElemT>
 {
 protected:
     TaskHelpersThrust<ElemT> helper;
-    double rcp_d;
-    size_t div_d;
 public:
     MultUnified(const TaskHelpersThrust<ElemT>& h,
                 const thrust::device_vector<ElemT>& v_wb,
@@ -922,10 +883,6 @@ public:
         ) : MultKernelBase<ElemT>(v_wb, v_t, data)
     {
         helper = h;
-        div_d = (AlphaOrBeta == SB_MULT_ALPHA)
-            ? (SingleOrDouble == SB_MULT_SINGLE ? helper.size_single_alpha : helper.size_double_alpha)
-            : (SingleOrDouble == SB_MULT_SINGLE ? helper.size_single_beta : helper.size_double_beta);
-        rcp_d = div_d ? 1.0 / double(div_d) : 0.0;
     }
 
     __device__ inline void loop_body(size_t i, int64_t& braIdx, ElemT& eij) {
@@ -941,14 +898,14 @@ public:
             size_t braBetaSize = helper.braBetaEnd - helper.braBetaStart;
             if (SingleOrDouble == SB_MULT_SINGLE) {
                 // SingleAlpha
-                if (this->tune & SBD_TUNE_FASTDIV) tpb_divmod(i, div_d, rcp_d, k, j);
-                else { k = i / helper.size_single_alpha; j = i % helper.size_single_alpha; }
+                k = i / helper.size_single_alpha;
+                j = i % helper.size_single_alpha;
                 ia = helper.SinglesFromAlphaBraIndex[j];
                 ja = helper.SinglesFromAlphaKetIndex[j];
             } else {
                 // DoubleAlpha
-                if (this->tune & SBD_TUNE_FASTDIV) tpb_divmod(i, div_d, rcp_d, k, j);
-                else { k = i / helper.size_double_alpha; j = i % helper.size_double_alpha; }
+                k = i / helper.size_double_alpha;
+                j = i % helper.size_double_alpha;
                 ia = helper.DoublesFromAlphaBraIndex[j];
                 ja = helper.DoublesFromAlphaKetIndex[j];
             }
@@ -959,14 +916,14 @@ public:
             size_t braAlphaSize = helper.braAlphaEnd - helper.braAlphaStart;
             if (SingleOrDouble == SB_MULT_SINGLE) {
                 // SingleBeta
-                if (this->tune & SBD_TUNE_FASTDIV) tpb_divmod(i, div_d, rcp_d, j, k);
-                else { j = i / helper.size_single_beta; k = i % helper.size_single_beta; }
+                j = i / helper.size_single_beta;
+                k = i % helper.size_single_beta;
                 ib = helper.SinglesFromBetaBraIndex[k];
                 jb = helper.SinglesFromBetaKetIndex[k];
             } else {
                 // DoubleBeta
-                if (this->tune & SBD_TUNE_FASTDIV) tpb_divmod(i, div_d, rcp_d, j, k);
-                else { j = i / helper.size_double_beta; k = i % helper.size_double_beta; }
+                j = i / helper.size_double_beta;
+                k = i % helper.size_double_beta;
                 ib = helper.DoublesFromBetaBraIndex[k];
                 jb = helper.DoublesFromBetaKetIndex[k];
             }
@@ -980,14 +937,6 @@ public:
 #ifndef SBD_USE_RANK_DISTRIBUTION
         if( (braIdx % this->mpi_size_h) != this->mpi_rank_h ) return;
 #endif
-        ElemT tv = 0;
-        if (this->tune & (SBD_TUNE_KET_ZERO | SBD_TUNE_SUPPORT)) {
-            size_t ketIdx0 = (ja - helper.ketAlphaStart) * (helper.ketBetaEnd - helper.ketBetaStart) + jb - helper.ketBetaStart;
-            if ((this->tune & SBD_TUNE_SUPPORT) && this->support &&
-                !(tpb_bit(this->support, braIdx) && tpb_bit(this->support, ketIdx0))) { braIdx = -1; return; }
-            tv = this->T[ketIdx0];
-            if (tv == 0) { braIdx = -1; return; }
-        }
         size_t* DetI = this->det_I + ((ia - helper.braAlphaStart) * this->bdets_size + ib - helper.braBetaStart) * this->D_size;
         if (AlphaOrBeta == SB_MULT_ALPHA) {
             if (SingleOrDouble == SB_MULT_SINGLE) {
@@ -1022,8 +971,7 @@ public:
                     helper.DoublesBetaCrAnSM[k + 3 * helper.size_double_beta]);
             }
         }
-        if ((this->tune & (SBD_TUNE_KET_ZERO | SBD_TUNE_SUPPORT)) && eij != 0) eij *= tv;
-        else if (eij != 0) {
+        if (eij != 0) {
             size_t ketIdx = (ja - helper.ketAlphaStart) * (helper.ketBetaEnd - helper.ketBetaStart)
                            + jb - helper.ketBetaStart;
             eij *= this->T[ketIdx];
@@ -1445,7 +1393,6 @@ void MultTPBThrust<ElemT>::run(
         slide_buf_ready = true;
     }
 
-    PhaseTimer::begin(1);
     auto time_copy_start = std::chrono::high_resolution_clock::now();
     if (helper.size() != 0) {
         if (mpi_size_b > 1) {
@@ -1467,7 +1414,6 @@ void MultTPBThrust<ElemT>::run(
         }
     }
 
-    PhaseTimer::mark(1, 8);
     double time_slid = 0.0;
     for (size_t task = 0; task < helper.size(); task++) {
         SBD_NVTX_RANGE_COLOR("for (size_t task ...", __LINE__ + task);
@@ -1526,7 +1472,6 @@ void MultTPBThrust<ElemT>::run(
             }
         }
 
-        PhaseTimer::mark(1, 9);
         braAlphaSize = helper[task].braAlphaEnd - helper[task].braAlphaStart;
         braBetaSize = helper[task].braBetaEnd - helper[task].braBetaStart;
 
@@ -1726,7 +1671,6 @@ void MultTPBThrust<ElemT>::run(
         auto time_task_count = std::chrono::duration_cast<std::chrono::microseconds>(time_task_end - time_task_start).count();
         std::cout << "     time for task " << task << " [" << helper[task].taskType << "] : " << 1.0e-6 * time_task_count << std::endl;
 #endif
-        PhaseTimer::mark(1, 11 + (int)helper[task].taskType);
     } // end for(size_t task=0; task < helper.size(); task++)
 
     auto time_mult_end = std::chrono::high_resolution_clock::now();
@@ -1744,7 +1688,6 @@ void MultTPBThrust<ElemT>::run(
         MpiAllreduce(Wb, MPI_SUM, this->h_comm_);
     }
 #endif
-    PhaseTimer::mark(1, 10);
     auto time_comm_end = std::chrono::high_resolution_clock::now();
 
 #ifdef SBD_DEBUG_MULT
