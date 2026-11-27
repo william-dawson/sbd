@@ -340,8 +340,7 @@ gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uin
         double a = 0.0;
         for (uint32_t y = xb0[r]; y < xb1[r]; ++y) {
           const uint2 eb = ellB[size_t(y - base[r]) * nB + ibr[r]];
-          const double tv = sT[eb.x - kB0];
-          if (tv == 0.0) continue;
+          const double tv = sT[eb.x - kB0];  // no zero test: both operands are in shared memory and a divergent branch costs more than the multiply
           const double v = sG[eb.y & 0x7fffffffu];
           a += (sgnA ^ (eb.y >> 31)) ? -v * tv : v * tv;
         }
