@@ -24,6 +24,14 @@ real spin-symmetric integrals, at most 62 orbitals, one electron count per strin
 SBD bit layout, fewer than 2^31 strings. Not tested: alpha set different from the beta set, other spin
 multiplicities, more than 2 nodes.
 
+## Launch bounds and toolchains
+
+The two alpha-beta kernels carry `__launch_bounds__` (tile kernel: 512 threads, 2 blocks per SM; non-tile kernel: 128 threads, 6 blocks per SM), which caps their register
+allocation. Measured on nvhpc 26.3-26.11 this takes the dense alpha-beta kernel from 6.5 s to 3.7 s on the older releases (26.11 already allocated better: 4.0 s to 3.7 s) and the
+sector one by 6%. Override with `-DGATHER_TILE_NOLB`, `-DGATHER_AB_NOLB`, or set `GATHER_TILE_BLOCK`, `GATHER_TILE_MINB`, `GATHER_AB_BS`, `GATHER_AB_MINB`, `GATHER_SS_BS`
+(and `-DGATHER_SS_LBOUND -DGATHER_SS_MINB=6` for the single/double kernels, worth about 1%). The tile width `GATHER_TILE_R` = 8 is a sharp optimum (4, 6, 10 and 16 are slower).
+On nvhpc 26.11 the CUDA 12.9 toolkit (`-DSBD_GPU_ARCH=cc100,cuda12.9`) is a further 2-12% on the sector alpha-beta and the single/double kernels.
+
 ## Phase timers
 
 `SBD_PHASE_TIMERS=1` prints device-synchronised wall-clock buckets for each Davidson phase and for the

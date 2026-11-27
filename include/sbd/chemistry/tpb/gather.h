@@ -73,10 +73,66 @@ __device__ inline uint32_t gather_lower_u32(const uint32_t *p, uint32_t lo, uint
   return lo;
 }
 
+// ---- tuning knobs (override with -D at build time) ----
+#ifndef GATHER_TILE_R
+#define GATHER_TILE_R 8           // bras per thread in the shared-memory alpha-beta tile
+#endif
+// Launch bounds are on by default: they cap the register allocation of the two hot alpha-beta kernels (tile: 64 registers, non-tile: 64) and were measured
+// 9-46% faster on the tile kernel and 6-12% on the non-tile one on every nvhpc release from 26.3 to 26.11 (report/sbd-gpu-tuning, section 11).
+// Build with -DGATHER_TILE_NOLB / -DGATHER_AB_NOLB to return to the compiler's own allocation.
+#ifndef GATHER_TILE_BLOCK
+#define GATHER_TILE_BLOCK 512     // threads per block of the tile kernel
+#endif
+#ifndef GATHER_TILE_MINB
+#define GATHER_TILE_MINB 2        // min blocks per SM (tile kernel)
+#endif
+#ifndef GATHER_TILE_NOLB
+#define GATHER_TILE_LB __launch_bounds__(GATHER_TILE_BLOCK, GATHER_TILE_MINB)
+#else
+#define GATHER_TILE_LB
+#endif
+#ifndef GATHER_AB_BS
+#define GATHER_AB_BS 128          // block size of the non-tile alpha-beta kernel
+#endif
+#ifndef GATHER_AB_MINB
+#define GATHER_AB_MINB 6          // min blocks per SM for the non-tile alpha-beta kernel
+#endif
+#ifndef GATHER_AB_NOLB
+#define GATHER_AB_LB __launch_bounds__(GATHER_AB_BS, GATHER_AB_MINB)
+#else
+#define GATHER_AB_LB
+#endif
+#ifndef GATHER_SS_BS
+#define GATHER_SS_BS 128          // block size of the single/double kernels
+#endif
+#ifndef GATHER_SS_MINB
+#define GATHER_SS_MINB 1          // min blocks per SM for the single/double kernels, used only with -DGATHER_SS_LBOUND
+#endif
+#ifdef GATHER_SS_LBOUND
+#define GATHER_SS_LB __launch_bounds__(GATHER_SS_BS, GATHER_SS_MINB)
+#else
+#define GATHER_SS_LB
+#endif
+#ifndef GATHER_AB_UNROLL
+#define GATHER_AB_UNROLL 0        // > 0: #pragma unroll N on the non-tile alpha-beta inner loop
+#endif
+#define GATHER_STR2(x) #x
+#define GATHER_STR(x) GATHER_STR2(x)
+#if GATHER_AB_UNROLL > 0
+#define GATHER_AB_PRAGMA _Pragma(GATHER_STR(unroll GATHER_AB_UNROLL))
+#else
+#define GATHER_AB_PRAGMA
+#endif
+#ifdef GATHER_USE_RESTRICT
+#define GR __restrict__
+#else
+#define GR
+#endif
+
 #define GATHER_COMMON_PARAMS                                                                        \
   size_t first, size_t count, const uint64_t *list, uint32_t bA0, uint32_t bA1, uint32_t bB0,       \
       uint32_t bB1, uint32_t kA0, uint32_t kA1, uint32_t kB0, uint32_t kB1, size_t blkB, double rcpB, \
-      size_t kS, const double *T, double *Wb
+      size_t kS, const double * GR T, double * GR Wb
 
 // Bra of this thread: from the support list, or decoded from the dense block index.
 #define GATHER_DECODE                                                                               \
@@ -101,9 +157,9 @@ __device__ inline uint32_t gather_lower_u32(const uint32_t *p, uint32_t lo, uint
 
 #define GATHER_STORE if (acc != 0.0) Wb[size_t(ia - bA0) * blkB + (ib - bB0)] += acc;
 
-__global__ void gather_ab_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint64_t *Sa, const uint64_t *epsA,
-                                 const uint32_t *offA, const uint2 *nbA, size_t nB, const uint64_t *Sb,
-                                 const uint32_t *offB, const uint2 *nbB, const uint2 *ellB, const double *I2) {
+__global__ void GATHER_AB_LB gather_ab_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint64_t *Sa, const uint64_t * GR epsA,
+                                 const uint32_t * GR offA, const uint2 * GR nbA, size_t nB, const uint64_t * GR Sb,
+                                 const uint32_t * GR offB, const uint2 *nbB, const uint2 * GR ellB, const double * GR I2) {
   GATHER_DECODE
   uint32_t xa0 = offA[ia], xa1 = offA[ia + 1], xb0 = offB[ib], xb1 = offB[ib + 1];
   if (kA0 != 0 || kA1 < nA) { xa0 = gather_lower_nb(nbA, xa0, xa1, kA0); xa1 = gather_lower_nb(nbA, xa0, xa1, kA1); }
@@ -114,6 +170,7 @@ __global__ void gather_ab_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint64_t
     const double *Trow = T + size_t(ea.x - kA0) * kS;
     const uint64_t em = epsA[ea.x];
     const uint32_t sgnA = (ea.y >> 31) ^ bra_par, ij = ea.y & 0x7fffffffu;
+    GATHER_AB_PRAGMA
     for (uint32_t y = xb0; y < xb1; ++y) {
       const uint2 eb = ellB[size_t(y - offB[ib]) * nB + ib];
       const double tv = Trow[eb.x - kB0];
@@ -127,7 +184,7 @@ __global__ void gather_ab_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint64_t
 }
 
 // single alpha: own = alpha set, other-spin string = beta string ib
-__global__ void gather_sa_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint32_t *offA, const uint2 *nbA,
+__global__ void GATHER_SS_LB gather_sa_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint32_t *offA, const uint2 *nbA,
                                  const double *FA, const uint64_t *RsA, size_t nB, const uint64_t *Sb,
                                  const double *NBb) {
   GATHER_DECODE
@@ -147,7 +204,7 @@ __global__ void gather_sa_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint32_t
 }
 
 // single beta: own = beta set, other-spin string = alpha string ia
-__global__ void gather_sb_kernel(GATHER_COMMON_PARAMS, size_t nB, const uint32_t *offB, const uint2 *nbB,
+__global__ void GATHER_SS_LB gather_sb_kernel(GATHER_COMMON_PARAMS, size_t nB, const uint32_t *offB, const uint2 *nbB,
                                  const double *FB, const uint64_t *RsB, size_t nA, const uint64_t *Sa,
                                  const double *NBa) {
   GATHER_DECODE
@@ -167,7 +224,7 @@ __global__ void gather_sb_kernel(GATHER_COMMON_PARAMS, size_t nB, const uint32_t
   GATHER_STORE
 }
 
-__global__ void gather_da_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint32_t *doffA, const uint32_t *dketA,
+__global__ void GATHER_SS_LB gather_da_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint32_t *doffA, const uint32_t *dketA,
                                  const uint32_t *dsigA, const double *VA, const uint64_t *dRaA,
                                  const uint64_t *Sb) {
   GATHER_DECODE
@@ -184,7 +241,7 @@ __global__ void gather_da_kernel(GATHER_COMMON_PARAMS, size_t nA, const uint32_t
   GATHER_STORE
 }
 
-__global__ void gather_db_kernel(GATHER_COMMON_PARAMS, size_t nB, const uint32_t *doffB, const uint32_t *dketB,
+__global__ void GATHER_SS_LB gather_db_kernel(GATHER_COMMON_PARAMS, size_t nB, const uint32_t *doffB, const uint32_t *dketB,
                                  const uint32_t *dsigB, const double *VB, const uint64_t *dRbB,
                                  const uint64_t *Sa) {
   GATHER_DECODE
@@ -243,7 +300,7 @@ __global__ void gather_transpose_kernel(const double *T, double *Tt, size_t rows
     if (x < rows && y + j < cols) Tt[(y + j) * rows + x] = tile[threadIdx.x][threadIdx.y + j];
 }
 
-__global__ void gather_sbt_kernel(GATHER_PARAMS_T, size_t nB, const uint32_t *offB, const uint2 *nbB,
+__global__ void GATHER_SS_LB gather_sbt_kernel(GATHER_PARAMS_T, size_t nB, const uint32_t *offB, const uint2 *nbB,
                                   const double *FB, const uint64_t *RsB, size_t nA, const uint64_t *Sa,
                                   const double *NBa) {
   GATHER_DECODE_T
@@ -262,7 +319,7 @@ __global__ void gather_sbt_kernel(GATHER_PARAMS_T, size_t nB, const uint32_t *of
   if (acc != 0.0) Wb[size_t(ia - bA0) * blkB + (ib - bB0)] += acc;
 }
 
-__global__ void gather_dbt_kernel(GATHER_PARAMS_T, size_t nB, const uint32_t *doffB, const uint32_t *dketB,
+__global__ void GATHER_SS_LB gather_dbt_kernel(GATHER_PARAMS_T, size_t nB, const uint32_t *doffB, const uint32_t *dketB,
                                   const uint32_t *dsigB, const double *VB, const uint64_t *dRbB,
                                   const uint64_t *Sa) {
   GATHER_DECODE_T
@@ -283,14 +340,13 @@ __global__ void gather_dbt_kernel(GATHER_PARAMS_T, size_t nB, const uint32_t *do
 // ranks); for every alpha neighbour ja it stages T[ja, :] with the ket parity folded in, and the
 // integral row (ij|.), so the per-thread beta loop reads shared memory only. Each thread carries
 // GATHER_TILE_R bras so the staging cost is amortised over blockDim * R bras per pass.
-#define GATHER_TILE_R 8
-__global__ void gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t *listOff,
+__global__ void GATHER_TILE_LB gather_ab_smem_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t *listOff,
                                       uint32_t bA0, uint32_t bA1, uint32_t bB0, uint32_t bB1, uint32_t kA0,
                                       uint32_t kA1, uint32_t kB0, uint32_t kB1, size_t blkB, size_t kS,
-                                      const double *T, double *Wb, size_t nA, const uint64_t *Sa,
-                                      const uint64_t *epsA, const uint32_t *offA, const uint2 *nbA, size_t nB,
-                                      const uint64_t *Sb, const uint32_t *offB, const uint2 *nbBt,
-                                      const uint2 *ellB, const double *I2, size_t npair) {
+                                      const double * GR T, double * GR Wb, size_t nA, const uint64_t *Sa,
+                                      const uint64_t * GR epsA, const uint32_t * GR offA, const uint2 * GR nbA, size_t nB,
+                                      const uint64_t * GR Sb, const uint32_t * GR offB, const uint2 *nbBt,
+                                      const uint2 * GR ellB, const double * GR I2, size_t npair) {
   extern __shared__ double sm[];
   double *sT = sm;
   double *sG = sm + kS;
@@ -580,7 +636,7 @@ public:
     const uint64_t *lp = has_list ? thrust::raw_pointer_cast(list.data()) : nullptr;
     const double *Tp = thrust::raw_pointer_cast(T.data());
     double *Wp = thrust::raw_pointer_cast(Wb.data());
-    constexpr int BS = 128;
+    constexpr int BS = GATHER_SS_BS, BSAB = GATHER_AB_BS;
 
     if (term == 0) {                              // shared-memory tile when the row fits
       const size_t npair = size_t(norb_) * (norb_ + 1) / 2;
@@ -591,7 +647,7 @@ public:
         const size_t iaN = blkA, cnt = iaN > size_t(rank) ? (iaN - rank + size - 1) / size : 0;
         if (cnt == 0) return true;
         cudaFuncSetAttribute(gather_ab_smem_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-        gather_ab_smem_kernel<<<dim3(cnt), 256, smem>>>(size_t(rank), size_t(size), lp,
+        gather_ab_smem_kernel<<<dim3(cnt), GATHER_TILE_BLOCK, smem>>>(size_t(rank), size_t(size), lp,
             has_list ? thrust::raw_pointer_cast(list_off.data()) : nullptr, r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1,
             r.kB0, r.kB1, blkB, kS, Tp, Wp, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(), SB.offp(),
             SB.nbp(), SB.ellp(), I2pk, npair);
@@ -632,7 +688,7 @@ public:
 #define GATHER_ARGS first, count, lp, r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1, r.kB0, r.kB1, blkB, rcpB, kS, Tp, Wp
     switch (term) {
       case 0:
-        gather_ab_kernel<<<grid, BS>>>(GATHER_ARGS, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(),
+        gather_ab_kernel<<<dim3((count + BSAB - 1) / BSAB), BSAB>>>(GATHER_ARGS, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(),
                                        SB.offp(), SB.nbp(), SB.ellp(), I2pk);
         break;
       case 1:
