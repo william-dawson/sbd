@@ -273,8 +273,9 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
                       uint32_t kB0, uint32_t kB1, size_t blkB, size_t kS, const double *T, double *Wb,
                       size_t nA, const uint64_t *epsA, const uint32_t *offA, const uint2 *nbA, size_t nB,
                       const uint64_t *Sb, const uint32_t *offB, const uint2 *nbB, const uint2 *ellB,
-                      const double *I2pk, size_t npair, const double *I2sq, uint32_t psh, float degB, int can_stage, uint32_t xb) {
-  extern __shared__ double sm[];   // xb staged T rows (kS each), then xb integral rows (npair each)
+                      const double *I2pk, size_t npair, const double *I2sq, uint32_t psh, float degB, int can_stage, uint32_t xb, uint32_t kc) {
+  // xb staged T rows (kS each) then xb integral rows; a row longer than kc is staged in two halves [0, kc) and [kc, kS) so that two blocks fit on an SM
+  extern __shared__ double sm[];
   const uint32_t ia = bA0 + uint32_t(rank) + uint32_t(blockIdx.x) * uint32_t(nrank);
   if (ia >= bA1) return;
   uint32_t l0 = 0, l1 = uint32_t(blkB);
@@ -293,23 +294,54 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
   const uint64_t eia = epsA[ia];
   const uint32_t per = blockDim.x * SBD_GATHER_TILE_ROWS;
   for (uint32_t c0 = 0; c0 < nlive; c0 += per) {
-    uint32_t ibr[SBD_GATHER_TILE_ROWS], col[SBD_GATHER_TILE_ROWS], xb0[SBD_GATHER_TILE_ROWS], n[SBD_GATHER_TILE_ROWS], par[SBD_GATHER_TILE_ROWS];
+    uint32_t ibr[SBD_GATHER_TILE_ROWS], col[SBD_GATHER_TILE_ROWS], xb0[SBD_GATHER_TILE_ROWS], n[SBD_GATHER_TILE_ROWS], par[SBD_GATHER_TILE_ROWS], cut[SBD_GATHER_TILE_ROWS];
     double acc[SBD_GATHER_TILE_ROWS];
 #pragma unroll
     for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
       const uint32_t c = c0 + threadIdx.x + uint32_t(r) * blockDim.x;
-      acc[r] = 0.0; ibr[r] = 0; col[r] = 0; xb0[r] = 0; n[r] = 0; par[r] = 0;
+      acc[r] = 0.0; ibr[r] = 0; col[r] = 0; xb0[r] = 0; n[r] = 0; par[r] = 0; cut[r] = 0;
       if (c < nlive) {
         // a support list keeps its own order; the dense range runs in degree order so a warp's loops are equally long
         const uint32_t ib = list ? uint32_t(list[l0 + c]) : permB[c];
         uint32_t b0 = offB[ib], b1 = offB[ib + 1];
         if (kB0 != 0 || kB1 < nB) { b0 = gather_lower_nb(nbB, b0, b1, kB0); b1 = gather_lower_nb(nbB, b0, b1, kB1); }
         ibr[r] = ib; col[r] = list ? ib : c; xb0[r] = b0 - offB[ib]; n[r] = b1 > b0 ? b1 - b0 : 0;
+        cut[r] = kc < kS ? gather_lower_nb(nbB, b0, b1 > b0 ? b1 : b0, kB0 + kc) - b0 : n[r];   // entries are sorted by ket
         par[r] = gather_parity(eia & Sb[ib]);
       }
     }
     for (uint32_t x = xa0; x < xa1;) {
-      if (stage) {
+      if (stage && kc < kS) {   // long row: two staged halves of the ket range, one alpha neighbour per round
+        const uint2 ea = nbA[x];
+        const double *Trow = T + size_t(ea.x - kA0) * kS;
+        const uint64_t em = epsA[ea.x];
+        double *dG = sm + kc;
+        __syncthreads();
+        for (size_t j = threadIdx.x; j < npair; j += blockDim.x) dG[j] = gather_pk(I2pk, ea.y & 0x7fffffffu, j);
+        const uint32_t s0 = ea.y >> 31;
+        for (uint32_t h = 0; h < 2; ++h) {
+          const uint32_t lo = h ? kc : 0, hi = h ? uint32_t(kS) : kc;
+          if (h) __syncthreads();
+          for (uint32_t j = lo + threadIdx.x; j < hi; j += blockDim.x) {
+            const double v = Trow[j];
+            sm[j - lo] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
+          }
+          __syncthreads();
+#pragma unroll
+          for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
+            const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
+            const uint32_t k0 = h ? cut[r] : 0, k1 = h ? n[r] : cut[r];
+            double a = 0.0;
+            for (uint32_t k = k0; k < k1; ++k) {
+              const uint2 eb = pe[size_t(k) * ellStride];
+              const double tv = sm[eb.x - kB0 - lo], v = dG[eb.y & 0x7fffffffu];
+              a += (eb.y >> 31) ? -v * tv : v * tv;
+            }
+            acc[r] += (s0 ^ par[r]) ? -a : a;
+          }
+        }
+        ++x;
+      } else if (stage) {
         // xb alpha neighbours per staging round: each ELL entry is loaded once and used for all of them
         const uint32_t nx = (xb == 2 && x + 1 < xa1) ? 2 : 1;
         __syncthreads();
@@ -677,10 +709,17 @@ public:
       // two alpha neighbours per staging round when both rows fit, one otherwise (SBD_GATHER_XB caps it)
       // and only while SBD_GATHER_TILE_MIN_BLOCKS_PER_SM blocks still fit on an SM (it must not cost occupancy)
       if (smem_sm_ == 0) { int dev = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&smem_sm_, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev); }
-      uint32_t xb = SBD_GATHER_XB;
+      uint32_t xb = SBD_GATHER_XB, kc = uint32_t(kS);
+      const auto fits_sm = [&](size_t bytes) { return (bytes + 1024) * SBD_GATHER_TILE_MIN_BLOCKS_PER_SM <= size_t(smem_sm_); };
       size_t smem = xb * (kS + npair) * sizeof(double);
-      if (xb > 1 && (smem > size_t(smem_limit) || (smem + 1024) * SBD_GATHER_TILE_MIN_BLOCKS_PER_SM > size_t(smem_sm_))) {
+      if (xb > 1 && (smem > size_t(smem_limit) || !fits_sm(smem))) {
         xb = 1; smem = (kS + npair) * sizeof(double);
+      }
+      // a row too long for two blocks per SM is staged in two halves instead
+      if (!fits_sm(smem)) {
+        const uint32_t half = uint32_t((kS + 1) / 2);
+        const size_t smem2 = (half + npair) * sizeof(double);
+        if (fits_sm(smem2)) { kc = half; smem = smem2; xb = 1; }
       }
       const int can_stage = smem <= size_t(smem_limit);
       if (can_stage) cudaFuncSetAttribute(gather_ab_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
@@ -698,7 +737,7 @@ public:
       }
       gather_ab_kernel<<<dim3(cnt), SBD_GATHER_TILE_BLOCK_SIZE, can_stage ? smem : 0>>>(size_t(rank), size_t(size), lp, loff, perm,
           stride, r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1, r.kB0, r.kB1, blkB, kS, Tp, Wp, SA.n, SA.epsp(), SA.offp(), SA.nbp(),
-          SB.n, SB.Sp(), SB.offp(), SB.nbp(), ell, I2pk, npair, thrust::raw_pointer_cast(I2sq.data()), psh_, degB, can_stage, xb);
+          SB.n, SB.Sp(), SB.offp(), SB.nbp(), ell, I2pk, npair, thrust::raw_pointer_cast(I2sq.data()), psh_, degB, can_stage, xb, kc);
       cudaDeviceSynchronize();
       return true;
     }
