@@ -9,7 +9,7 @@ element is assembled from per-excitation tables instead of being re-derived from
   alpha-beta   sign * (a_out a_in | b_out b_in)
                sign = sigma_a * sigma_b * (-1)^(eps(bra) + eps(ket))
   single       sign * (F[e] + NB[pair][other-spin string])
-  double       sign * V[e]
+  double       sign * V[e]   (V carries the excitation's own sign)
 
 The sign factorizations reproduce SBD's interleaved-layout parity() and TwoExcite() exactly.
 
@@ -50,6 +50,13 @@ __host__ __device__ inline size_t gather_pair(size_t p, size_t q) {
 __host__ __device__ inline double gather_pk(const double *pk, size_t ij, size_t kl) {
   const size_t hi = ij > kl ? ij : kl, lo = ij > kl ? kl : ij;
   return pk[hi * (hi + 1) / 2 + lo];
+}
+
+// Parity of a 64-bit mask. nvc++ turns __popcll(m) & 1 into a long xor fold; one POPC of lo ^ hi is shorter.
+__device__ __forceinline__ uint32_t gather_parity(uint64_t m) {
+  uint32_t r;
+  asm("popc.b32 %0, %1;" : "=r"(r) : "r"(uint32_t(m) ^ uint32_t(m >> 32)));
+  return r & 1u;
 }
 
 // bra block [bA0,bA1) x [bB0,bB1), ket block [kA0,kA1) x [kB0,kB1) of one task
@@ -143,24 +150,28 @@ static_assert(SBD_GATHER_TILE_ROWS >= 1, "SBD_GATHER_TILE_ROWS must be positive"
 __global__ void __launch_bounds__(SBD_GATHER_AB_BLOCK_SIZE, SBD_GATHER_AB_MIN_BLOCKS_PER_SM)
 gather_ab_kernel(SBD_GATHER_PARAMS, size_t nA, const uint64_t *Sa, const uint64_t *epsA,
                                  const uint32_t *offA, const uint2 *nbA, size_t nB, const uint64_t *Sb,
-                                 const uint32_t *offB, const uint2 *nbB, const uint2 *ellB, const double *I2) {
+                                 const uint32_t *offB, const uint2 *nbB, const uint2 *ellB, const double *I2, uint32_t psh) {
   SBD_GATHER_DECODE
   uint32_t xa0 = offA[ia], xa1 = offA[ia + 1], xb0 = offB[ib], xb1 = offB[ib + 1];
   if (kA0 != 0 || kA1 < nA) { xa0 = gather_lower_nb(nbA, xa0, xa1, kA0); xa1 = gather_lower_nb(nbA, xa0, xa1, kA1); }
   if (kB0 != 0 || kB1 < nB) { xb0 = gather_lower_nb(nbB, xb0, xb1, kB0); xb1 = gather_lower_nb(nbB, xb0, xb1, kB1); }
-  const uint32_t bra_par = __popcll(epsA[ia] & Sb[ib]) & 1u;
+  const uint32_t bra_par = gather_parity(epsA[ia] & Sb[ib]);
+  // I2 here is the signed square table: row ij holds +(ij|kl) at kl and -(ij|kl) at kl + 2^psh, and the
+  // ELL entry's second word is kl | sign << psh, so every sign is an XOR on the index
+  const uint2 *ell0 = ellB + ib;
+  const uint32_t off0 = offB[ib];
   for (uint32_t x = xa0; x < xa1; ++x) {
     const uint2 ea = nbA[x];
     const double *Trow = T + size_t(ea.x - kA0) * kS;
+    const double *Irow = I2 + (size_t(ea.y & 0x7fffffffu) << (psh + 1));
     const uint64_t em = epsA[ea.x];
-    const uint32_t sgnA = (ea.y >> 31) ^ bra_par, ij = ea.y & 0x7fffffffu;
-    for (uint32_t y = xb0; y < xb1; ++y) {
-      const uint2 eb = ellB[size_t(y - offB[ib]) * nB + ib];
+    const uint32_t sA = ((ea.y >> 31) ^ bra_par) << psh;
+    const uint2 *pe = ell0 + size_t(xb0 - off0) * nB;
+    for (uint32_t y = xb0; y < xb1; ++y, pe += nB) {
+      const uint2 eb = *pe;
       const double tv = Trow[eb.x - kB0];
       if (tv == 0.0) continue;
-      const double v = gather_pk(I2, ij, eb.y & 0x7fffffffu);
-      const uint32_t sg = sgnA ^ (eb.y >> 31) ^ (__popcll(em & Sb[eb.x]) & 1u);
-      acc += sg ? -v * tv : v * tv;
+      acc = fma(Irow[eb.y ^ sA ^ (gather_parity(em & Sb[eb.x]) << psh)], tv, acc);
     }
   }
   SBD_GATHER_STORE
@@ -180,14 +191,14 @@ __global__ void gather_sa_kernel(SBD_GATHER_PARAMS, size_t nA, const uint32_t *o
     const double tv = T[size_t(en.x - kA0) * kS + (ib - kB0)];
     if (tv == 0.0) continue;
     const double val = FA[e] + NBb[size_t(en.y & 0x7fffffffu) * nB + ib];
-    const uint32_t sg = (en.y >> 31) ^ (__popcll(So & RsA[e]) & 1u);
+    const uint32_t sg = (en.y >> 31) ^ gather_parity(So & RsA[e]);
     acc += sg ? -val * tv : val * tv;
   }
   SBD_GATHER_STORE
 }
 
 __global__ void gather_da_kernel(SBD_GATHER_PARAMS, size_t nA, const uint32_t *doffA, const uint32_t *dketA,
-                                 const uint32_t *dsigA, const double *VA, const uint64_t *dRaA,
+                                 const double *VA, const uint64_t *dRaA,
                                  const uint64_t *Sb) {
   SBD_GATHER_DECODE
   if (ib < kB0 || ib >= kB1) return;
@@ -197,7 +208,7 @@ __global__ void gather_da_kernel(SBD_GATHER_PARAMS, size_t nA, const uint32_t *d
   for (uint32_t e = x0; e < x1; ++e) {
     const double tv = T[size_t(dketA[e] - kA0) * kS + (ib - kB0)];
     if (tv == 0.0) continue;
-    const uint32_t sg = dsigA[e] ^ (__popcll(So & dRaA[e]) & 1u);
+    const uint32_t sg = gather_parity(So & dRaA[e]);   // the excitation's own sign is folded into VA
     acc += sg ? -VA[e] * tv : VA[e] * tv;
   }
   SBD_GATHER_STORE
@@ -257,14 +268,14 @@ __global__ void gather_sbt_kernel(SBD_GATHER_PARAMS_T, size_t nB, const uint32_t
     const double tv = Tt[size_t(en.x - kB0) * kAs + (ia - kA0)];
     if (tv == 0.0) continue;
     const double val = FB[e] + NBa[size_t(en.y & 0x7fffffffu) * nA + ia];
-    const uint32_t sg = (en.y >> 31) ^ (__popcll(So & RsB[e]) & 1u);
+    const uint32_t sg = (en.y >> 31) ^ gather_parity(So & RsB[e]);
     acc += sg ? -val * tv : val * tv;
   }
   if (acc != 0.0) Wb[size_t(ia - bA0) * blkB + (ib - bB0)] += acc;
 }
 
 __global__ void gather_dbt_kernel(SBD_GATHER_PARAMS_T, size_t nB, const uint32_t *doffB, const uint32_t *dketB,
-                                  const uint32_t *dsigB, const double *VB, const uint64_t *dRbB,
+                                  const double *VB, const uint64_t *dRbB,
                                   const uint64_t *Sa) {
   SBD_GATHER_DECODE_T
   if (ia < kA0 || ia >= kA1) return;
@@ -274,7 +285,7 @@ __global__ void gather_dbt_kernel(SBD_GATHER_PARAMS_T, size_t nB, const uint32_t
   for (uint32_t e = x0; e < x1; ++e) {
     const double tv = Tt[size_t(dketB[e] - kB0) * kAs + (ia - kA0)];
     if (tv == 0.0) continue;
-    const uint32_t sg = dsigB[e] ^ (__popcll(So & dRbB[e]) & 1u);
+    const uint32_t sg = gather_parity(So & dRbB[e]);   // the excitation's own sign is folded into VB
     acc += sg ? -VB[e] * tv : VB[e] * tv;
   }
   if (acc != 0.0) Wb[size_t(ia - bA0) * blkB + (ib - bB0)] += acc;
@@ -315,7 +326,7 @@ gather_ab_smem_kernel(size_t rank, size_t nrank, const uint32_t *permB,
         ibr[r] = ib;
         xb0[r] = offB[ib]; xb1[r] = offB[ib + 1]; base[r] = xb0[r];
         if (kB0 != 0 || kB1 < nB) { xb0[r] = gather_lower_nb(nbBt, xb0[r], xb1[r], kB0); xb1[r] = gather_lower_nb(nbBt, xb0[r], xb1[r], kB1); }
-        par[r] = __popcll(epsA[ia] & Sb[ib]) & 1u;
+        par[r] = gather_parity(epsA[ia] & Sb[ib]);
         xb1[r] = xb1[r] > xb0[r] ? xb1[r] : xb0[r];
       }
     }
@@ -326,7 +337,7 @@ gather_ab_smem_kernel(size_t rank, size_t nrank, const uint32_t *permB,
       const uint64_t em = epsA[ea.x];
       for (size_t j = threadIdx.x; j < kS; j += blockDim.x) {
         const double v = Trow[j];
-        sT[j] = (__popcll(em & Sb[kB0 + j]) & 1u) ? -v : v;
+        sT[j] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
       }
       const uint32_t ij = ea.y & 0x7fffffffu;
       for (size_t j = threadIdx.x; j < npair; j += blockDim.x) sG[j] = gather_pk(I2, ij, j);
@@ -386,12 +397,23 @@ __global__ void gather_nb_setup(size_t n, size_t npair, const uint64_t *S, const
   NB[idx] = acc;
 }
 
-__global__ void gather_double_setup(size_t m, const uint32_t *orb, const double *I2pk, double *V) {
+__global__ void gather_double_setup(size_t m, const uint32_t *orb, const uint32_t *sig, const double *I2pk, double *V) {
   const size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (e >= m) return;
   const uint32_t o = orb[e];
   const size_t I = o & 255, J = (o >> 8) & 255, A = (o >> 16) & 255, B = (o >> 24) & 255;
-  V[e] = gather_pk(I2pk, gather_pair(A, I), gather_pair(B, J)) - gather_pk(I2pk, gather_pair(A, J), gather_pair(B, I));
+  const double v = gather_pk(I2pk, gather_pair(A, I), gather_pair(B, J)) - gather_pk(I2pk, gather_pair(A, J), gather_pair(B, I));
+  V[e] = sig[e] ? -v : v;
+}
+
+// signed square integral table for gather_ab_kernel: row ij, columns [0, P) = +(ij|kl), [P, 2P) = -(ij|kl), P = 2^psh
+__global__ void gather_i2sgn_setup(size_t npair, uint32_t psh, const double *I2pk, double *out) {
+  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x, P = size_t(1) << psh;
+  if (idx >= npair * P) return;
+  const size_t ij = idx >> psh, kl = idx & (P - 1);
+  const double v = kl < npair ? gather_pk(I2pk, ij, kl) : 0.0;
+  out[(ij << (psh + 1)) + kl] = v;
+  out[(ij << (psh + 1)) + P + kl] = -v;
 }
 
 template <class I1T>
@@ -419,10 +441,11 @@ __global__ void gather_sorted_ell_fill(uint32_t m, const uint32_t *perm, const u
 // ---- host-side tables ---------------------------------------------------------------------------
 struct GatherSet {
   size_t n = 0;
+  uint32_t psh = 0;   // log2 of the padded pair count (signed square integral table)
   thrust::device_vector<uint64_t> S, eps, Rs_a, Rs_b, dRa, dRb;
-  thrust::device_vector<uint32_t> off, nb, doff, dket, dsig;
+  thrust::device_vector<uint32_t> off, nb, doff, dket;
   thrust::device_vector<double> F, NB, V;
-  thrust::device_vector<uint32_t> ell;   // 2 words per entry: (ket, ent), column-major so lanes coalesce
+  thrust::device_vector<uint32_t> ell;   // 2 words per entry: (ket, kl | sign << psh), column-major so lanes coalesce
 
   const uint2 *ellp() const { return reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(ell.data())); }
   const uint64_t *Sp() const { return thrust::raw_pointer_cast(S.data()); }
@@ -466,8 +489,9 @@ struct GatherSet {
       std::vector<uint32_t> e(std::max<size_t>(2 * K * n, 2), 0);
       for (size_t i = 0; i < n; ++i)
         for (uint32_t k = 0; k < o[i + 1] - o[i]; ++k) {
+          const uint32_t w = nbh[2 * (o[i] + k) + 1];
           e[2 * (size_t(k) * n + i)] = nbh[2 * (o[i] + k)];
-          e[2 * (size_t(k) * n + i) + 1] = nbh[2 * (o[i] + k) + 1];
+          e[2 * (size_t(k) * n + i) + 1] = (w & 0x7fffffffu) | ((w >> 31) << psh);   // index into the signed table: kl | sign << psh
         }
       ell.assign(e.begin(), e.end());
     }
@@ -507,12 +531,13 @@ struct GatherSet {
       }
       doff.assign(d_off.begin(), d_off.end());
       dket.assign(ket.begin(), ket.end());
-      dsig.assign(sig.begin(), sig.end());
+      thrust::device_vector<uint32_t> dsig(sig.begin(), sig.end());   // the excitation's own sign goes into V
       dRa.assign(ra.begin(), ra.end());
       dRb.assign(rb.begin(), rb.end());
       thrust::device_vector<uint32_t> dorb(orb.begin(), orb.end());
       V.resize(std::max<size_t>(ket.size(), 1));
-      gather_double_setup<<<(ket.size() + 255) / 256, 256>>>(ket.size(), thrust::raw_pointer_cast(dorb.data()), I2pk,
+      gather_double_setup<<<(ket.size() + 255) / 256, 256>>>(ket.size(), thrust::raw_pointer_cast(dorb.data()),
+                                                             thrust::raw_pointer_cast(dsig.data()), I2pk,
                                                              thrust::raw_pointer_cast(V.data()));
     }
     cudaDeviceSynchronize();
@@ -557,6 +582,8 @@ public:
   }
   const double *I2pk = nullptr;
   size_t norb_ = 0;
+  uint32_t psh_ = 0;
+  thrust::device_vector<double> I2sgn;            // signed square integral table (gather_ab_kernel)
 
   template <class I1T, class I2T>
   bool build(const std::vector<uint64_t> &as, const std::vector<uint64_t> &bs, size_t norb, const I1T &I1,
@@ -577,6 +604,14 @@ public:
     I2pk = I2pk_dev;
     norb_ = norb;
     shared = (as == bs);
+    {
+      const size_t npair = norb * (norb + 1) / 2;
+      psh_ = 0;
+      while ((size_t(1) << psh_) < npair) ++psh_;
+      I2sgn.resize(npair << (psh_ + 1));
+      gather_i2sgn_setup<<<((npair << psh_) + 255) / 256, 256>>>(npair, psh_, I2pk_dev, thrust::raw_pointer_cast(I2sgn.data()));
+    }
+    A.psh = psh_; B.psh = psh_;
     A.build(as, norb, I1, I2, I2pk);
     if (!shared) B.build(bs, norb, I1, I2, I2pk);
     ok = true;
@@ -651,7 +686,7 @@ public:
                                         thrust::raw_pointer_cast(SA.NB.data()));
       else
         gather_dbt_kernel<<<grid, BS>>>(SBD_GATHER_ARGS_T, SB.n, thrust::raw_pointer_cast(SB.doff.data()),
-                                        thrust::raw_pointer_cast(SB.dket.data()), thrust::raw_pointer_cast(SB.dsig.data()),
+                                        thrust::raw_pointer_cast(SB.dket.data()),
                                         thrust::raw_pointer_cast(SB.V.data()), thrust::raw_pointer_cast(SB.dRb.data()), SA.Sp());
 #undef SBD_GATHER_ARGS_T
       cudaDeviceSynchronize();
@@ -667,7 +702,7 @@ public:
     switch (term) {
       case 0:
         gather_ab_kernel<<<dim3((count + BSAB - 1) / BSAB), BSAB>>>(SBD_GATHER_ARGS, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(),
-                                       SB.offp(), SB.nbp(), SB.ellp(), I2pk);
+                                       SB.offp(), SB.nbp(), SB.ellp(), thrust::raw_pointer_cast(I2sgn.data()), psh_);
         break;
       case 1:
         gather_sa_kernel<<<grid, BS>>>(SBD_GATHER_ARGS, SA.n, SA.offp(), SA.nbp(), thrust::raw_pointer_cast(SA.F.data()),
@@ -676,7 +711,7 @@ public:
         break;
       default:
         gather_da_kernel<<<grid, BS>>>(SBD_GATHER_ARGS, SA.n, thrust::raw_pointer_cast(SA.doff.data()),
-                                       thrust::raw_pointer_cast(SA.dket.data()), thrust::raw_pointer_cast(SA.dsig.data()),
+                                       thrust::raw_pointer_cast(SA.dket.data()),
                                        thrust::raw_pointer_cast(SA.V.data()), thrust::raw_pointer_cast(SA.dRa.data()), SB.Sp());
         break;
     }
