@@ -156,22 +156,23 @@ gather_ab_kernel(SBD_GATHER_PARAMS, size_t nA, const uint64_t *Sa, const uint64_
   if (kA0 != 0 || kA1 < nA) { xa0 = gather_lower_nb(nbA, xa0, xa1, kA0); xa1 = gather_lower_nb(nbA, xa0, xa1, kA1); }
   if (kB0 != 0 || kB1 < nB) { xb0 = gather_lower_nb(nbB, xb0, xb1, kB0); xb1 = gather_lower_nb(nbB, xb0, xb1, kB1); }
   const uint32_t bra_par = gather_parity(epsA[ia] & Sb[ib]);
-  // I2 here is the signed square table: row ij holds +(ij|kl) at kl and -(ij|kl) at kl + 2^psh, and the
-  // ELL entry's second word is kl | sign << psh, so every sign is an XOR on the index
+  // pointer step through the ELL and a square integral table (I2, rows of 2^psh): no triangular index per connection
   const uint2 *ell0 = ellB + ib;
   const uint32_t off0 = offB[ib];
   for (uint32_t x = xa0; x < xa1; ++x) {
     const uint2 ea = nbA[x];
     const double *Trow = T + size_t(ea.x - kA0) * kS;
-    const double *Irow = I2 + (size_t(ea.y & 0x7fffffffu) << (psh + 1));
+    const double *Irow = I2 + (size_t(ea.y & 0x7fffffffu) << psh);
     const uint64_t em = epsA[ea.x];
-    const uint32_t sA = ((ea.y >> 31) ^ bra_par) << psh;
+    const uint32_t sgnA = (ea.y >> 31) ^ bra_par;
     const uint2 *pe = ell0 + size_t(xb0 - off0) * nB;
     for (uint32_t y = xb0; y < xb1; ++y, pe += nB) {
       const uint2 eb = *pe;
       const double tv = Trow[eb.x - kB0];
       if (tv == 0.0) continue;
-      acc = fma(Irow[eb.y ^ sA ^ (gather_parity(em & Sb[eb.x]) << psh)], tv, acc);
+      const double v = Irow[eb.y & 0x7fffffffu];
+      const uint32_t sg = sgnA ^ (eb.y >> 31) ^ gather_parity(em & Sb[eb.x]);
+      acc += sg ? -v * tv : v * tv;
     }
   }
   SBD_GATHER_STORE
@@ -406,14 +407,13 @@ __global__ void gather_double_setup(size_t m, const uint32_t *orb, const uint32_
   V[e] = sig[e] ? -v : v;
 }
 
-// signed square integral table for gather_ab_kernel: row ij, columns [0, P) = +(ij|kl), [P, 2P) = -(ij|kl), P = 2^psh
-__global__ void gather_i2sgn_setup(size_t npair, uint32_t psh, const double *I2pk, double *out) {
+// square integral table for gather_ab_kernel: row ij holds (ij|kl) at column kl, rows padded to P = 2^psh
+__global__ void gather_i2sq_setup(size_t npair, uint32_t psh, const double *I2pk, double *out) {
   const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x, P = size_t(1) << psh;
   if (idx >= npair * P) return;
   const size_t ij = idx >> psh, kl = idx & (P - 1);
   const double v = kl < npair ? gather_pk(I2pk, ij, kl) : 0.0;
-  out[(ij << (psh + 1)) + kl] = v;
-  out[(ij << (psh + 1)) + P + kl] = -v;
+  out[(ij << psh) + kl] = v;
 }
 
 template <class I1T>
@@ -441,11 +441,10 @@ __global__ void gather_sorted_ell_fill(uint32_t m, const uint32_t *perm, const u
 // ---- host-side tables ---------------------------------------------------------------------------
 struct GatherSet {
   size_t n = 0;
-  uint32_t psh = 0;   // log2 of the padded pair count (signed square integral table)
   thrust::device_vector<uint64_t> S, eps, Rs_a, Rs_b, dRa, dRb;
   thrust::device_vector<uint32_t> off, nb, doff, dket;
   thrust::device_vector<double> F, NB, V;
-  thrust::device_vector<uint32_t> ell;   // 2 words per entry: (ket, kl | sign << psh), column-major so lanes coalesce
+  thrust::device_vector<uint32_t> ell;   // 2 words per entry: (ket, ent), column-major so lanes coalesce
 
   const uint2 *ellp() const { return reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(ell.data())); }
   const uint64_t *Sp() const { return thrust::raw_pointer_cast(S.data()); }
@@ -489,9 +488,8 @@ struct GatherSet {
       std::vector<uint32_t> e(std::max<size_t>(2 * K * n, 2), 0);
       for (size_t i = 0; i < n; ++i)
         for (uint32_t k = 0; k < o[i + 1] - o[i]; ++k) {
-          const uint32_t w = nbh[2 * (o[i] + k) + 1];
           e[2 * (size_t(k) * n + i)] = nbh[2 * (o[i] + k)];
-          e[2 * (size_t(k) * n + i) + 1] = (w & 0x7fffffffu) | ((w >> 31) << psh);   // index into the signed table: kl | sign << psh
+          e[2 * (size_t(k) * n + i) + 1] = nbh[2 * (o[i] + k) + 1];
         }
       ell.assign(e.begin(), e.end());
     }
@@ -583,7 +581,7 @@ public:
   const double *I2pk = nullptr;
   size_t norb_ = 0;
   uint32_t psh_ = 0;
-  thrust::device_vector<double> I2sgn;            // signed square integral table (gather_ab_kernel)
+  thrust::device_vector<double> I2sq;             // square integral table, rows padded to 2^psh_ (gather_ab_kernel)
 
   template <class I1T, class I2T>
   bool build(const std::vector<uint64_t> &as, const std::vector<uint64_t> &bs, size_t norb, const I1T &I1,
@@ -608,10 +606,9 @@ public:
       const size_t npair = norb * (norb + 1) / 2;
       psh_ = 0;
       while ((size_t(1) << psh_) < npair) ++psh_;
-      I2sgn.resize(npair << (psh_ + 1));
-      gather_i2sgn_setup<<<((npair << psh_) + 255) / 256, 256>>>(npair, psh_, I2pk_dev, thrust::raw_pointer_cast(I2sgn.data()));
+      I2sq.resize(npair << psh_);
+      gather_i2sq_setup<<<((npair << psh_) + 255) / 256, 256>>>(npair, psh_, I2pk_dev, thrust::raw_pointer_cast(I2sq.data()));
     }
-    A.psh = psh_; B.psh = psh_;
     A.build(as, norb, I1, I2, I2pk);
     if (!shared) B.build(bs, norb, I1, I2, I2pk);
     ok = true;
@@ -702,7 +699,7 @@ public:
     switch (term) {
       case 0:
         gather_ab_kernel<<<dim3((count + BSAB - 1) / BSAB), BSAB>>>(SBD_GATHER_ARGS, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(),
-                                       SB.offp(), SB.nbp(), SB.ellp(), thrust::raw_pointer_cast(I2sgn.data()), psh_);
+                                       SB.offp(), SB.nbp(), SB.ellp(), thrust::raw_pointer_cast(I2sq.data()), psh_);
         break;
       case 1:
         gather_sa_kernel<<<grid, BS>>>(SBD_GATHER_ARGS, SA.n, SA.offp(), SA.nbp(), thrust::raw_pointer_cast(SA.F.data()),
