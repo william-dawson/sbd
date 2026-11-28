@@ -83,25 +83,16 @@ __device__ inline uint32_t gather_lower_u32(const uint32_t *p, uint32_t lo, uint
 }
 
 // Launch geometry, same convention as SBD_TPB_BLOCK_SIZE / SBD_TPB_MIN_BLOCKS_PER_SM in mult_thrust.h.
-// The two alpha-beta kernels carry __launch_bounds__ because the compiler's own register allocation
-// is poor for them (nvhpc 26.3: 80 registers for the tile kernel, 40 for the non-tile one); capping
-// them at 64 registers was 9-46% faster on the tile kernel and 6-12% on the non-tile one on every
-// nvhpc release from 26.3 to 26.11.
-//   SBD_GATHER_TILE_BLOCK_SIZE / _MIN_BLOCKS_PER_SM  shared-memory alpha-beta kernel
-//   SBD_GATHER_AB_BLOCK_SIZE / _MIN_BLOCKS_PER_SM    alpha-beta kernel without the tile (sparse input)
+// The alpha-beta kernel carries __launch_bounds__ because the compiler's own register allocation is poor
+// for it (nvhpc 26.3: 80 registers); capping it at 64 was faster on every nvhpc release from 26.3 to 26.11.
+//   SBD_GATHER_TILE_BLOCK_SIZE / _MIN_BLOCKS_PER_SM  alpha-beta kernel
 //   SBD_GATHER_BLOCK_SIZE                            single and double excitation kernels
-//   SBD_GATHER_TILE_ROWS                             bras per thread in the tile kernel (8 is a sharp optimum)
+//   SBD_GATHER_TILE_ROWS                             bras per thread in the alpha-beta kernel (8 is a sharp optimum)
 #ifndef SBD_GATHER_TILE_BLOCK_SIZE
   #define SBD_GATHER_TILE_BLOCK_SIZE 512
 #endif
 #ifndef SBD_GATHER_TILE_MIN_BLOCKS_PER_SM
   #define SBD_GATHER_TILE_MIN_BLOCKS_PER_SM 2
-#endif
-#ifndef SBD_GATHER_AB_BLOCK_SIZE
-  #define SBD_GATHER_AB_BLOCK_SIZE 128
-#endif
-#ifndef SBD_GATHER_AB_MIN_BLOCKS_PER_SM
-  #define SBD_GATHER_AB_MIN_BLOCKS_PER_SM 6
 #endif
 #ifndef SBD_GATHER_BLOCK_SIZE
   #define SBD_GATHER_BLOCK_SIZE 128
@@ -111,11 +102,9 @@ __device__ inline uint32_t gather_lower_u32(const uint32_t *p, uint32_t lo, uint
 #endif
 static_assert(SBD_GATHER_TILE_BLOCK_SIZE % 32 == 0 && SBD_GATHER_TILE_BLOCK_SIZE <= 1024,
               "SBD_GATHER_TILE_BLOCK_SIZE must be a multiple of 32 up to 1024");
-static_assert(SBD_GATHER_AB_BLOCK_SIZE % 32 == 0 && SBD_GATHER_AB_BLOCK_SIZE <= 1024,
-              "SBD_GATHER_AB_BLOCK_SIZE must be a multiple of 32 up to 1024");
 static_assert(SBD_GATHER_BLOCK_SIZE % 32 == 0 && SBD_GATHER_BLOCK_SIZE <= 1024,
               "SBD_GATHER_BLOCK_SIZE must be a multiple of 32 up to 1024");
-static_assert(SBD_GATHER_TILE_MIN_BLOCKS_PER_SM >= 1 && SBD_GATHER_AB_MIN_BLOCKS_PER_SM >= 1,
+static_assert(SBD_GATHER_TILE_MIN_BLOCKS_PER_SM >= 1,
               "minimum blocks per SM must be at least 1");
 static_assert(SBD_GATHER_TILE_ROWS >= 1, "SBD_GATHER_TILE_ROWS must be positive");
 
@@ -146,37 +135,6 @@ static_assert(SBD_GATHER_TILE_ROWS >= 1, "SBD_GATHER_TILE_ROWS must be positive"
   double acc = 0.0;
 
 #define SBD_GATHER_STORE if (acc != 0.0) Wb[size_t(ia - bA0) * blkB + (ib - bB0)] += acc;
-
-__global__ void __launch_bounds__(SBD_GATHER_AB_BLOCK_SIZE, SBD_GATHER_AB_MIN_BLOCKS_PER_SM)
-gather_ab_kernel(SBD_GATHER_PARAMS, size_t nA, const uint64_t *Sa, const uint64_t *epsA,
-                                 const uint32_t *offA, const uint2 *nbA, size_t nB, const uint64_t *Sb,
-                                 const uint32_t *offB, const uint2 *nbB, const uint2 *ellB, const double *I2, uint32_t psh) {
-  SBD_GATHER_DECODE
-  uint32_t xa0 = offA[ia], xa1 = offA[ia + 1], xb0 = offB[ib], xb1 = offB[ib + 1];
-  if (kA0 != 0 || kA1 < nA) { xa0 = gather_lower_nb(nbA, xa0, xa1, kA0); xa1 = gather_lower_nb(nbA, xa0, xa1, kA1); }
-  if (kB0 != 0 || kB1 < nB) { xb0 = gather_lower_nb(nbB, xb0, xb1, kB0); xb1 = gather_lower_nb(nbB, xb0, xb1, kB1); }
-  const uint32_t bra_par = gather_parity(epsA[ia] & Sb[ib]);
-  // pointer step through the ELL and a square integral table (I2, rows of 2^psh): no triangular index per connection
-  const uint2 *ell0 = ellB + ib;
-  const uint32_t off0 = offB[ib];
-  for (uint32_t x = xa0; x < xa1; ++x) {
-    const uint2 ea = nbA[x];
-    const double *Trow = T + size_t(ea.x - kA0) * kS;
-    const double *Irow = I2 + (size_t(ea.y & 0x7fffffffu) << psh);
-    const uint64_t em = epsA[ea.x];
-    const uint32_t sgnA = (ea.y >> 31) ^ bra_par;
-    const uint2 *pe = ell0 + size_t(xb0 - off0) * nB;
-    for (uint32_t y = xb0; y < xb1; ++y, pe += nB) {
-      const uint2 eb = *pe;
-      const double tv = Trow[eb.x - kB0];
-      if (tv == 0.0) continue;
-      const double v = Irow[eb.y & 0x7fffffffu];
-      const uint32_t sg = sgnA ^ (eb.y >> 31) ^ gather_parity(em & Sb[eb.x]);
-      acc += sg ? -v * tv : v * tv;
-    }
-  }
-  SBD_GATHER_STORE
-}
 
 // single alpha: own = alpha set, other-spin string = beta string ib
 __global__ void gather_sa_kernel(SBD_GATHER_PARAMS, size_t nA, const uint32_t *offA, const uint2 *nbA,
@@ -292,75 +250,108 @@ __global__ void gather_dbt_kernel(SBD_GATHER_PARAMS_T, size_t nB, const uint32_t
   if (acc != 0.0) Wb[size_t(ia - bA0) * blkB + (ib - bB0)] += acc;
 }
 
-// alpha-beta with a shared-memory tile: one block owns alpha string ia (cyclic over the Hamiltonian
-// ranks); for every alpha neighbour ja it stages T[ja, :] with the ket parity folded in, and the
-// integral row (ij|.), so the per-thread beta loop reads shared memory only. Each thread carries
-// SBD_GATHER_TILE_ROWS bras so the staging cost is amortised over blockDim * R bras per pass.
+// ---- alpha-beta: one block per alpha string -------------------------------------------------------
+// A block owns alpha string ia (cyclic over the Hamiltonian ranks) and computes its bras: all of them in degree order
+// (permB, sorted ELL, stride blkB) or only the live ones of a sector support (list entries [l0, l1), ELL stride nB).
+// For each alpha neighbour the T row is staged in shared memory with the ket parity folded in, together with the
+// integral row, when that is the cheaper way to read it: staging moves kS doubles once (kS * 8 / 32 coalesced sectors),
+// the direct path gathers about nlive * degB scattered 32-byte sectors. Dense blocks therefore stage and sparse ones
+// gather, with no threshold to tune. Each thread carries SBD_GATHER_TILE_ROWS bras.
+__device__ inline uint32_t gather_lower_u64(const uint64_t *p, uint32_t lo, uint32_t hi, uint64_t k) {
+  while (lo < hi) {
+    const uint32_t m = (lo + hi) >> 1;
+    if (p[m] < k) lo = m + 1; else hi = m;
+  }
+  return lo;
+}
 __global__ void __launch_bounds__(SBD_GATHER_TILE_BLOCK_SIZE, SBD_GATHER_TILE_MIN_BLOCKS_PER_SM)
-gather_ab_smem_kernel(size_t rank, size_t nrank, const uint32_t *permB,
-                                      uint32_t bA0, uint32_t bA1, uint32_t bB0, uint32_t bB1, uint32_t kA0,
-                                      uint32_t kA1, uint32_t kB0, uint32_t kB1, size_t blkB, size_t kS,
-                                      const double *T, double *Wb, size_t nA, const uint64_t *Sa,
-                                      const uint64_t *epsA, const uint32_t *offA, const uint2 *nbA, size_t nB,
-                                      const uint64_t *Sb, const uint32_t *offB, const uint2 *nbBt,
-                                      const uint2 *ellB, const double *I2, size_t npair) {
+gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t *list_off, const uint32_t *permB, size_t ellStride,
+                      uint32_t bA0, uint32_t bA1, uint32_t bB0, uint32_t bB1, uint32_t kA0, uint32_t kA1,
+                      uint32_t kB0, uint32_t kB1, size_t blkB, size_t kS, const double *T, double *Wb,
+                      size_t nA, const uint64_t *epsA, const uint32_t *offA, const uint2 *nbA, size_t nB,
+                      const uint64_t *Sb, const uint32_t *offB, const uint2 *nbB, const uint2 *ellB,
+                      const double *I2pk, size_t npair, const double *I2sq, uint32_t psh, float degB, int can_stage) {
   extern __shared__ double sm[];
   double *sT = sm;
   double *sG = sm + kS;
   const uint32_t ia = bA0 + uint32_t(rank) + uint32_t(blockIdx.x) * uint32_t(nrank);
   if (ia >= bA1) return;
-  const uint32_t nbra = uint32_t(blkB);
+  uint32_t l0 = 0, l1 = uint32_t(blkB);
+  if (list) {
+    l0 = list_off[ia]; l1 = list_off[ia + 1];
+    if (bB0 != 0 || bB1 < nB) {
+      l0 = gather_lower_u64(list, l0, l1, (uint64_t(ia) << 32) | bB0);
+      l1 = gather_lower_u64(list, l0, l1, (uint64_t(ia) << 32) | bB1);
+    }
+  }
+  if (l0 >= l1) return;
+  const uint32_t nlive = l1 - l0;
+  const bool stage = can_stage && float(nlive) * degB * 32.0f > float(kS) * 8.0f;   // block-uniform
   uint32_t xa0 = offA[ia], xa1 = offA[ia + 1];
   if (kA0 != 0 || kA1 < nA) { xa0 = gather_lower_nb(nbA, xa0, xa1, kA0); xa1 = gather_lower_nb(nbA, xa0, xa1, kA1); }
+  const uint64_t eia = epsA[ia];
   const uint32_t per = blockDim.x * SBD_GATHER_TILE_ROWS;
-  for (uint32_t c0 = 0; c0 < nbra; c0 += per) {
-    uint32_t ibr[SBD_GATHER_TILE_ROWS], xb0[SBD_GATHER_TILE_ROWS], xb1[SBD_GATHER_TILE_ROWS], par[SBD_GATHER_TILE_ROWS], base[SBD_GATHER_TILE_ROWS];
+  for (uint32_t c0 = 0; c0 < nlive; c0 += per) {
+    uint32_t ibr[SBD_GATHER_TILE_ROWS], col[SBD_GATHER_TILE_ROWS], xb0[SBD_GATHER_TILE_ROWS], n[SBD_GATHER_TILE_ROWS], par[SBD_GATHER_TILE_ROWS];
     double acc[SBD_GATHER_TILE_ROWS];
 #pragma unroll
     for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
       const uint32_t c = c0 + threadIdx.x + uint32_t(r) * blockDim.x;
-      acc[r] = 0.0; xb0[r] = 0; xb1[r] = 0; par[r] = 0; ibr[r] = 0; base[r] = 0;
-      bool valid = c < nbra;
-      uint32_t ib = 0;
-      if (valid) ib = permB[c];   // bras in order of increasing degree: lanes of a warp then run equally long inner loops
-      if (valid) {
-        ibr[r] = ib;
-        xb0[r] = offB[ib]; xb1[r] = offB[ib + 1]; base[r] = xb0[r];
-        if (kB0 != 0 || kB1 < nB) { xb0[r] = gather_lower_nb(nbBt, xb0[r], xb1[r], kB0); xb1[r] = gather_lower_nb(nbBt, xb0[r], xb1[r], kB1); }
-        par[r] = gather_parity(epsA[ia] & Sb[ib]);
-        xb1[r] = xb1[r] > xb0[r] ? xb1[r] : xb0[r];
+      acc[r] = 0.0; ibr[r] = 0; col[r] = 0; xb0[r] = 0; n[r] = 0; par[r] = 0;
+      if (c < nlive) {
+        // a support list keeps its own order; the dense range runs in degree order so a warp's loops are equally long
+        const uint32_t ib = list ? uint32_t(list[l0 + c]) : permB[c];
+        uint32_t b0 = offB[ib], b1 = offB[ib + 1];
+        if (kB0 != 0 || kB1 < nB) { b0 = gather_lower_nb(nbB, b0, b1, kB0); b1 = gather_lower_nb(nbB, b0, b1, kB1); }
+        ibr[r] = ib; col[r] = list ? ib : c; xb0[r] = b0 - offB[ib]; n[r] = b1 > b0 ? b1 - b0 : 0;
+        par[r] = gather_parity(eia & Sb[ib]);
       }
     }
     for (uint32_t x = xa0; x < xa1; ++x) {
       const uint2 ea = nbA[x];
-      __syncthreads();
+      const uint32_t sgn0 = ea.y >> 31, ij = ea.y & 0x7fffffffu;
       const double *Trow = T + size_t(ea.x - kA0) * kS;
       const uint64_t em = epsA[ea.x];
-      for (size_t j = threadIdx.x; j < kS; j += blockDim.x) {
-        const double v = Trow[j];
-        sT[j] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
-      }
-      const uint32_t ij = ea.y & 0x7fffffffu;
-      for (size_t j = threadIdx.x; j < npair; j += blockDim.x) sG[j] = gather_pk(I2, ij, j);
-      __syncthreads();
-      const uint32_t sgn0 = ea.y >> 31;
-#pragma unroll
-      for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
-        const uint32_t sgnA = sgn0 ^ par[r];
-        double a = 0.0;
-        for (uint32_t y = xb0[r]; y < xb1[r]; ++y) {
-          const uint2 eb = ellB[size_t(y - base[r]) * blkB + (c0 + threadIdx.x + uint32_t(r) * blockDim.x)];
-          const double tv = sT[eb.x - kB0];  // no zero test: both operands are in shared memory and a divergent branch costs more than the multiply
-          const double v = sG[eb.y & 0x7fffffffu];
-          a += (sgnA ^ (eb.y >> 31)) ? -v * tv : v * tv;
+      if (stage) {
+        __syncthreads();
+        for (size_t j = threadIdx.x; j < kS; j += blockDim.x) {
+          const double v = Trow[j];
+          sT[j] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
         }
-        acc[r] += a;
+        for (size_t j = threadIdx.x; j < npair; j += blockDim.x) sG[j] = gather_pk(I2pk, ij, j);
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
+          const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
+          double a = 0.0;
+          for (uint32_t k = 0; k < n[r]; ++k) {
+            const uint2 eb = pe[size_t(k) * ellStride];
+            const double tv = sT[eb.x - kB0];   // no zero test: both operands are in shared memory and a divergent branch costs more
+            const double v = sG[eb.y & 0x7fffffffu];
+            a += (eb.y >> 31) ? -v * tv : v * tv;
+          }
+          acc[r] += (sgn0 ^ par[r]) ? -a : a;
+        }
+      } else {
+        const double *Irow = I2sq + (size_t(ij) << psh);
+#pragma unroll
+        for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
+          const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
+          double a = 0.0;
+          for (uint32_t k = 0; k < n[r]; ++k) {
+            const uint2 eb = pe[size_t(k) * ellStride];
+            const double tv = Trow[eb.x - kB0];
+            if (tv == 0.0) continue;
+            const double v = Irow[eb.y & 0x7fffffffu];
+            a += ((eb.y >> 31) ^ gather_parity(em & Sb[eb.x])) ? -v * tv : v * tv;
+          }
+          acc[r] += (sgn0 ^ par[r]) ? -a : a;
+        }
       }
     }
 #pragma unroll
     for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r)
-      if (xb1[r] > xb0[r] && acc[r] != 0.0) Wb[size_t(ia - bA0) * blkB + (ibr[r] - bB0)] += acc[r];
-    __syncthreads();
+      if (n[r] && acc[r] != 0.0) Wb[size_t(ia - bA0) * blkB + (ibr[r] - bB0)] += acc[r];
   }
 }
 
@@ -645,25 +636,32 @@ public:
     const uint64_t *lp = has_list ? thrust::raw_pointer_cast(list.data()) : nullptr;
     const double *Tp = thrust::raw_pointer_cast(T.data());
     double *Wp = thrust::raw_pointer_cast(Wb.data());
-    constexpr int BS = SBD_GATHER_BLOCK_SIZE, BSAB = SBD_GATHER_AB_BLOCK_SIZE;
+    constexpr int BS = SBD_GATHER_BLOCK_SIZE;
 
-    if (term == 0) {                              // shared-memory tile when the row fits
+    if (term == 0) {                              // alpha-beta: one block per alpha string, dense or over the support
+      const size_t iaN = blkA, cnt = iaN > size_t(rank) ? (iaN - rank + size - 1) / size : 0;
+      if (cnt == 0) return true;
       const size_t npair = size_t(norb_) * (norb_ + 1) / 2;
       const size_t smem = (kS + npair) * sizeof(double);
-      // the register-tiled staging wins on dense vectors and loses on a sparse sector support
-      const bool want_smem = !has_list;
-      if (want_smem && smem <= size_t(smem_limit) && blkA > 0) {
-        const size_t iaN = blkA, cnt = iaN > size_t(rank) ? (iaN - rank + size - 1) / size : 0;
-        if (cnt == 0) return true;
-        cudaFuncSetAttribute(gather_ab_smem_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+      const int can_stage = smem <= size_t(smem_limit);
+      if (can_stage) cudaFuncSetAttribute(gather_ab_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+      const float degB = float(SB.nb.size() / 2) / float(SB.n);
+      const uint32_t *perm = nullptr, *loff = nullptr;
+      const uint2 *ell = SB.ellp();
+      size_t stride = SB.n;
+      if (!has_list) {
         const SortedBras &sb = sorted_bras(SB, r.bB0, r.bB1);
-        gather_ab_smem_kernel<<<dim3(cnt), SBD_GATHER_TILE_BLOCK_SIZE, smem>>>(size_t(rank), size_t(size),
-            thrust::raw_pointer_cast(sb.perm.data()), r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1,
-            r.kB0, r.kB1, blkB, kS, Tp, Wp, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(), SB.offp(),
-            SB.nbp(), reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(sb.ell.data())), I2pk, npair);
-        cudaDeviceSynchronize();
-        return true;
+        perm = thrust::raw_pointer_cast(sb.perm.data());
+        ell = reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(sb.ell.data()));
+        stride = blkB;
+      } else {
+        loff = thrust::raw_pointer_cast(list_off.data());
       }
+      gather_ab_kernel<<<dim3(cnt), SBD_GATHER_TILE_BLOCK_SIZE, can_stage ? smem : 0>>>(size_t(rank), size_t(size), lp, loff, perm,
+          stride, r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1, r.kB0, r.kB1, blkB, kS, Tp, Wp, SA.n, SA.epsp(), SA.offp(), SA.nbp(),
+          SB.n, SB.Sp(), SB.offp(), SB.nbp(), ell, I2pk, npair, thrust::raw_pointer_cast(I2sq.data()), psh_, degB, can_stage);
+      cudaDeviceSynchronize();
+      return true;
     }
     if (term == 3 || term == 4) {   // beta terms: transposed T, ib-major bras
       const size_t total = has_list ? list_t.size() : blkA * blkB;
@@ -697,10 +695,6 @@ public:
     const dim3 grid((count + BS - 1) / BS);
 #define SBD_GATHER_ARGS first, count, lp, r.bA0, r.bA1, r.bB0, r.bB1, r.kA0, r.kA1, r.kB0, r.kB1, blkB, rcpB, kS, Tp, Wp
     switch (term) {
-      case 0:
-        gather_ab_kernel<<<dim3((count + BSAB - 1) / BSAB), BSAB>>>(SBD_GATHER_ARGS, SA.n, SA.Sp(), SA.epsp(), SA.offp(), SA.nbp(), SB.n, SB.Sp(),
-                                       SB.offp(), SB.nbp(), SB.ellp(), thrust::raw_pointer_cast(I2sq.data()), psh_);
-        break;
       case 1:
         gather_sa_kernel<<<grid, BS>>>(SBD_GATHER_ARGS, SA.n, SA.offp(), SA.nbp(), thrust::raw_pointer_cast(SA.F.data()),
                                        thrust::raw_pointer_cast(SA.Rs_a.data()), SB.n, SB.Sp(),

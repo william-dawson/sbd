@@ -20,12 +20,18 @@ When the input vector is known to vanish outside a set of determinants and the o
 overlay, for example), `MultTPBThrust::set_live_determinants(bras)` restricts every term to those bras (ascending, packed `ia << 32 | ib`).
 `set_gather_enabled(false/true)` switches the path off and on between calls, which is how a caller can compare against the original kernels.
 
+## Alpha-beta kernel
+
+One block owns one alpha string and computes its bras: all of them in degree order, or only the live ones when a support list is set. For each alpha
+neighbour the block either stages the T row and the integral row in shared memory or reads T directly from global memory, whichever moves fewer
+32-byte sectors (`kS * 8 / 32` coalesced against roughly `live bras * beta degree` scattered). Dense blocks stage and sparse ones gather, so the same
+kernel serves a full product space and a sparse sector support without a threshold.
+
 ## Launch geometry
 
-The two alpha-beta kernels carry `__launch_bounds__`, which caps their register allocation at 64: tile kernel 512 threads x 2 blocks per SM,
-non-tile kernel 128 threads x 6 blocks per SM. Measured on nvhpc 26.3 through 26.11 this is 9-46% faster on the dense tile kernel and 6-12% on the sparse one.
-The values are macros with the `SBD_TPB_BLOCK_SIZE` convention (`SBD_GATHER_TILE_BLOCK_SIZE`, `SBD_GATHER_TILE_MIN_BLOCKS_PER_SM`,
-`SBD_GATHER_AB_BLOCK_SIZE`, `SBD_GATHER_AB_MIN_BLOCKS_PER_SM`, `SBD_GATHER_BLOCK_SIZE`, `SBD_GATHER_TILE_ROWS`). The tile width 8 is a sharp optimum.
+The alpha-beta kernel carries `__launch_bounds__` (512 threads x 2 blocks per SM, which caps its register allocation at 64). Measured on nvhpc 26.3
+through 26.11 this is 9-46% faster than the compiler's own allocation. The values are macros with the `SBD_TPB_BLOCK_SIZE` convention
+(`SBD_GATHER_TILE_BLOCK_SIZE`, `SBD_GATHER_TILE_MIN_BLOCKS_PER_SM`, `SBD_GATHER_BLOCK_SIZE`, `SBD_GATHER_TILE_ROWS`). Eight bras per thread is a sharp optimum.
 
 ## Validation
 
