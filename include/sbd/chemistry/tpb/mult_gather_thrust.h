@@ -274,7 +274,7 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
                       size_t nA, const uint64_t *epsA, const uint32_t *offA, const uint2 *nbA, size_t nB,
                       const uint64_t *Sb, const uint32_t *offB, const uint2 *nbB, const uint2 *ellB,
                       const double *I2pk, size_t npair, const double *I2sq, uint32_t psh, float degB, int can_stage, uint32_t xb, uint32_t kc) {
-  // xb staged T rows (kS each) then xb integral rows; a row longer than kc is staged in two halves [0, kc) and [kc, kS) so that two blocks fit on an SM
+  // xb staged T rows (kS each) then xb integral rows; a ket range longer than kc is staged in chunks of kc so that two blocks fit on an SM
   extern __shared__ double sm[];
   const uint32_t ia = bA0 + uint32_t(rank) + uint32_t(blockIdx.x) * uint32_t(nrank);
   if (ia >= bA1) return;
@@ -294,103 +294,88 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
   const uint64_t eia = epsA[ia];
   const uint32_t per = blockDim.x * SBD_GATHER_TILE_ROWS;
   for (uint32_t c0 = 0; c0 < nlive; c0 += per) {
-    uint32_t ibr[SBD_GATHER_TILE_ROWS], col[SBD_GATHER_TILE_ROWS], xb0[SBD_GATHER_TILE_ROWS], n[SBD_GATHER_TILE_ROWS], par[SBD_GATHER_TILE_ROWS], cut[SBD_GATHER_TILE_ROWS];
+    uint32_t ibr[SBD_GATHER_TILE_ROWS], col[SBD_GATHER_TILE_ROWS], xb0[SBD_GATHER_TILE_ROWS], n[SBD_GATHER_TILE_ROWS], par[SBD_GATHER_TILE_ROWS];
     double acc[SBD_GATHER_TILE_ROWS];
 #pragma unroll
     for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
       const uint32_t c = c0 + threadIdx.x + uint32_t(r) * blockDim.x;
-      acc[r] = 0.0; ibr[r] = 0; col[r] = 0; xb0[r] = 0; n[r] = 0; par[r] = 0; cut[r] = 0;
+      acc[r] = 0.0; ibr[r] = 0; col[r] = 0; xb0[r] = 0; n[r] = 0; par[r] = 0;
       if (c < nlive) {
         // a support list keeps its own order; the dense range runs in degree order so a warp's loops are equally long
         const uint32_t ib = list ? uint32_t(list[l0 + c]) : permB[c];
         uint32_t b0 = offB[ib], b1 = offB[ib + 1];
         if (kB0 != 0 || kB1 < nB) { b0 = gather_lower_nb(nbB, b0, b1, kB0); b1 = gather_lower_nb(nbB, b0, b1, kB1); }
         ibr[r] = ib; col[r] = list ? ib : c; xb0[r] = b0 - offB[ib]; n[r] = b1 > b0 ? b1 - b0 : 0;
-        cut[r] = kc < kS ? gather_lower_nb(nbB, b0, b1 > b0 ? b1 : b0, kB0 + kc) - b0 : n[r];   // entries are sorted by ket
         par[r] = gather_parity(eia & Sb[ib]);
       }
     }
-    for (uint32_t x = xa0; x < xa1;) {
-      if (stage && kc < kS) {   // long row: two staged halves of the ket range, one alpha neighbour per round
-        const uint2 ea = nbA[x];
-        const double *Trow = T + size_t(ea.x - kA0) * kS;
-        const uint64_t em = epsA[ea.x];
-        double *dG = sm + kc;
-        __syncthreads();
-        for (size_t j = threadIdx.x; j < npair; j += blockDim.x) dG[j] = gather_pk(I2pk, ea.y & 0x7fffffffu, j);
-        const uint32_t s0 = ea.y >> 31;
-        for (uint32_t h = 0; h < 2; ++h) {
-          const uint32_t lo = h ? kc : 0, hi = h ? uint32_t(kS) : kc;
-          if (h) __syncthreads();
-          for (uint32_t j = lo + threadIdx.x; j < hi; j += blockDim.x) {
-            const double v = Trow[j];
-            sm[j - lo] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
+    if (stage) {
+      // the ket range in chunks [lo, hi) of kc (one chunk when it fits): each row's entries are sorted by ket, so a chunk's entries are a
+      // contiguous run found once per row and chunk; xb0[r] / n[r] then track the unconsumed part of the row
+      for (uint32_t lo = 0; lo < uint32_t(kS); lo += kc) {
+        const uint32_t hi = min(uint32_t(kS), lo + kc);
+        uint32_t len[SBD_GATHER_TILE_ROWS];
+#pragma unroll
+        for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
+          const uint32_t b = offB[ibr[r]] + xb0[r];
+          len[r] = (hi >= uint32_t(kS) || n[r] == 0) ? n[r] : gather_lower_nb(nbB, b, b + n[r], kB0 + hi) - b;
+        }
+        for (uint32_t x = xa0; x < xa1;) {
+          // xb alpha neighbours per staging round: each ELL entry is loaded once and used for all of them
+          const uint32_t nx = (xb == 2 && x + 1 < xa1) ? 2 : 1;
+          __syncthreads();
+          for (uint32_t b = 0; b < nx; ++b) {
+            const uint2 ea = nbA[x + b];
+            const double *Trow = T + size_t(ea.x - kA0) * kS;
+            const uint64_t em = epsA[ea.x];
+            double *dT = sm + size_t(b) * kc, *dG = sm + size_t(xb) * kc + size_t(b) * npair;
+            for (uint32_t j = lo + threadIdx.x; j < hi; j += blockDim.x) {
+              const double v = Trow[j];
+              dT[j - lo] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
+            }
+            for (size_t j = threadIdx.x; j < npair; j += blockDim.x) dG[j] = gather_pk(I2pk, ea.y & 0x7fffffffu, j);
           }
           __syncthreads();
+          const uint32_t off = kB0 + lo;   // shared index of ket q is q - off
+          const double *sT0 = sm, *sG0 = sm + size_t(xb) * kc;
+          const uint32_t s0 = nbA[x].y >> 31;
+          if (nx == 2) {
+            const double *sT1 = sm + kc, *sG1 = sG0 + npair;
+            const uint32_t s1 = nbA[x + 1].y >> 31;
 #pragma unroll
-          for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
-            const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
-            const uint32_t k0 = h ? cut[r] : 0, k1 = h ? n[r] : cut[r];
-            double a = 0.0;
-            for (uint32_t k = k0; k < k1; ++k) {
-              const uint2 eb = pe[size_t(k) * ellStride];
-              const double tv = sm[eb.x - kB0 - lo], v = dG[eb.y & 0x7fffffffu];
-              a += (eb.y >> 31) ? -v * tv : v * tv;
+            for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
+              const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
+              double a0 = 0.0, a1 = 0.0;
+              for (uint32_t k = 0; k < len[r]; ++k) {
+                const uint2 eb = pe[size_t(k) * ellStride];
+                const uint32_t q = eb.x - off, pr = eb.y & 0x7fffffffu;
+                const double t0 = sT0[q], v0 = sG0[pr], t1 = sT1[q], v1 = sG1[pr];   // no zero test (shared operands)
+                a0 += (eb.y >> 31) ? -v0 * t0 : v0 * t0;
+                a1 += (eb.y >> 31) ? -v1 * t1 : v1 * t1;
+              }
+              acc[r] += (s0 ^ par[r]) ? -a0 : a0;
+              acc[r] += (s1 ^ par[r]) ? -a1 : a1;
             }
-            acc[r] += (s0 ^ par[r]) ? -a : a;
-          }
-        }
-        ++x;
-      } else if (stage) {
-        // xb alpha neighbours per staging round: each ELL entry is loaded once and used for all of them
-        const uint32_t nx = (xb == 2 && x + 1 < xa1) ? 2 : 1;
-        __syncthreads();
-        for (uint32_t b = 0; b < nx; ++b) {
-          const uint2 ea = nbA[x + b];
-          const double *Trow = T + size_t(ea.x - kA0) * kS;
-          const uint64_t em = epsA[ea.x];
-          double *dT = sm + size_t(b) * kS, *dG = sm + size_t(xb) * kS + size_t(b) * npair;
-          for (size_t j = threadIdx.x; j < kS; j += blockDim.x) {
-            const double v = Trow[j];
-            dT[j] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
-          }
-          for (size_t j = threadIdx.x; j < npair; j += blockDim.x) dG[j] = gather_pk(I2pk, ea.y & 0x7fffffffu, j);
-        }
-        __syncthreads();
-        const double *sT0 = sm, *sG0 = sm + size_t(xb) * kS;
-        const uint32_t s0 = nbA[x].y >> 31;
-        if (nx == 2) {
-          const double *sT1 = sm + kS, *sG1 = sG0 + npair;
-          const uint32_t s1 = nbA[x + 1].y >> 31;
+          } else {
 #pragma unroll
-          for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
-            const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
-            double a0 = 0.0, a1 = 0.0;
-            for (uint32_t k = 0; k < n[r]; ++k) {
-              const uint2 eb = pe[size_t(k) * ellStride];
-              const uint32_t q = eb.x - kB0, pr = eb.y & 0x7fffffffu;
-              const double t0 = sT0[q], v0 = sG0[pr], t1 = sT1[q], v1 = sG1[pr];   // no zero test (shared operands)
-              a0 += (eb.y >> 31) ? -v0 * t0 : v0 * t0;
-              a1 += (eb.y >> 31) ? -v1 * t1 : v1 * t1;
+            for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
+              const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
+              double a = 0.0;
+              for (uint32_t k = 0; k < len[r]; ++k) {
+                const uint2 eb = pe[size_t(k) * ellStride];
+                const double tv = sT0[eb.x - off], v = sG0[eb.y & 0x7fffffffu];
+                a += (eb.y >> 31) ? -v * tv : v * tv;
+              }
+              acc[r] += (s0 ^ par[r]) ? -a : a;
             }
-            acc[r] += (s0 ^ par[r]) ? -a0 : a0;
-            acc[r] += (s1 ^ par[r]) ? -a1 : a1;
           }
-        } else {
-#pragma unroll
-          for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) {
-            const uint2 *pe = ellB + (size_t(xb0[r]) * ellStride + col[r]);
-            double a = 0.0;
-            for (uint32_t k = 0; k < n[r]; ++k) {
-              const uint2 eb = pe[size_t(k) * ellStride];
-              const double tv = sT0[eb.x - kB0], v = sG0[eb.y & 0x7fffffffu];
-              a += (eb.y >> 31) ? -v * tv : v * tv;
-            }
-            acc[r] += (s0 ^ par[r]) ? -a : a;
-          }
+          x += nx;
         }
-        x += nx;
-      } else {
+#pragma unroll
+        for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r) { xb0[r] += len[r]; n[r] -= len[r]; }
+      }
+    } else {
+      for (uint32_t x = xa0; x < xa1;) {
         const uint2 ea = nbA[x];
         const uint32_t sgn0 = ea.y >> 31, ij = ea.y & 0x7fffffffu;
         const double *Trow = T + size_t(ea.x - kA0) * kS;
@@ -414,7 +399,7 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
     }
 #pragma unroll
     for (int r = 0; r < SBD_GATHER_TILE_ROWS; ++r)
-      if (n[r] && acc[r] != 0.0) Wb[size_t(ia - bA0) * blkB + (ibr[r] - bB0)] += acc[r];
+      if (acc[r] != 0.0) Wb[size_t(ia - bA0) * blkB + (ibr[r] - bB0)] += acc[r];
   }
 }
 
@@ -706,21 +691,20 @@ public:
       const size_t iaN = blkA, cnt = iaN > size_t(rank) ? (iaN - rank + size - 1) / size : 0;
       if (cnt == 0) return true;
       const size_t npair = size_t(norb_) * (norb_ + 1) / 2;
-      // two alpha neighbours per staging round when both rows fit, one otherwise (SBD_GATHER_XB caps it)
-      // and only while SBD_GATHER_TILE_MIN_BLOCKS_PER_SM blocks still fit on an SM (it must not cost occupancy)
       if (smem_sm_ == 0) { int dev = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&smem_sm_, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev); }
-      uint32_t xb = SBD_GATHER_XB, kc = uint32_t(kS);
-      const auto fits_sm = [&](size_t bytes) { return (bytes + 1024) * SBD_GATHER_TILE_MIN_BLOCKS_PER_SM <= size_t(smem_sm_); };
-      size_t smem = xb * (kS + npair) * sizeof(double);
-      if (xb > 1 && (smem > size_t(smem_limit) || !fits_sm(smem))) {
-        xb = 1; smem = (kS + npair) * sizeof(double);
-      }
-      // a row too long for two blocks per SM is staged in two halves instead
-      if (!fits_sm(smem)) {
-        const uint32_t half = uint32_t((kS + 1) / 2);
-        const size_t smem2 = (half + npair) * sizeof(double);
-        if (fits_sm(smem2)) { kc = half; smem = smem2; xb = 1; }
-      }
+      // stage the ket range in the fewest equal chunks that keep SBD_GATHER_TILE_MIN_BLOCKS_PER_SM blocks per SM, sized for two alpha
+      // neighbours per round when they fit (SBD_GATHER_XB caps it); a single chunk is whole-row staging
+      const size_t cap = size_t(smem_sm_) / SBD_GATHER_TILE_MIN_BLOCKS_PER_SM - 1024;     // bytes per block
+      auto room = [&](uint32_t nx) -> size_t {                                           // kets per chunk at nx neighbours per round
+        const size_t per = cap / (nx * sizeof(double));
+        return per > npair ? per - npair : 0;
+      };
+      uint32_t xb = SBD_GATHER_XB > 1 && room(2) >= 1024 ? 2 : 1;
+      size_t kmax = room(xb);
+      if (kmax < 1024) kmax = kS;                                                          // integral row leaves no room: one block per SM
+      const size_t m = (kS + kmax - 1) / kmax;
+      uint32_t kc = uint32_t((kS + m - 1) / m);
+      size_t smem = xb * (size_t(kc) + npair) * sizeof(double);
       const int can_stage = smem <= size_t(smem_limit);
       if (can_stage) cudaFuncSetAttribute(gather_ab_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
       const float degB = float(SB.nb.size() / 2) / float(SB.n);
