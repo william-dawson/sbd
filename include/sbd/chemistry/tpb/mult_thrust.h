@@ -1396,8 +1396,13 @@ void MultTPBThrust<ElemT>::run(
     auto time_copy_start = std::chrono::high_resolution_clock::now();
     if (helper.size() != 0) {
         if (mpi_size_b > 1) {
+#ifdef SBD_USE_NCCL
+            Mpi2dSlide(Wk, T[active_T], adet_comm_size, bdet_comm_size,
+                        -helper[0].adetShift, -helper[0].bdetShift, this->b_comm_, this->b_nccl_comm_);
+#else
             Mpi2dSlide(Wk, T[active_T], adet_comm_size, bdet_comm_size,
                         -helper[0].adetShift, -helper[0].bdetShift, this->b_comm_);
+#endif
         } else {
             T[active_T] = Wk;
         }
@@ -1465,7 +1470,12 @@ void MultTPBThrust<ElemT>::run(
 #endif
                     int adetslide = helper[extask].adetShift - helper[extask + 1].adetShift;
                     int bdetslide = helper[extask].bdetShift - helper[extask + 1].bdetShift;
+#ifdef SBD_USE_NCCL
+                    slide_mpi2d.ExchangeAsync(T[active_T], T[recv_T], adet_comm_size, bdet_comm_size, adetslide, bdetslide, this->b_comm_,
+                                              this->b_nccl_comm_, extask);
+#else
                     slide_mpi2d.ExchangeAsync(T[active_T], T[recv_T], adet_comm_size, bdet_comm_size, adetslide, bdetslide, this->b_comm_, extask);
+#endif
                     task_sent = extask + 1;
                     break;
                 }

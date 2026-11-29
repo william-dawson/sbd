@@ -315,6 +315,51 @@ void _Mpi2dSlide(const ElemT* A,
 #endif
 }
 
+#ifdef SBD_USE_NCCL
+// The 2-D slide through NCCL point-to-point on the communicator's NCCL twin (same rank order). MPI point-to-point of device
+// buffers between nodes fails on some fabrics (Rikyu, HPC-X 2.25-2.50: UCX RDMA put of a CUDA buffer) where NCCL works.
+inline void Slide2dPeers(MPI_Comm comm, int x_size, int y_size, int x_slide, int y_slide, int &dist, int &source)
+{
+    int mpi_rank;
+    MPI_Comm_rank(comm, &mpi_rank);
+    const int x_rank = mpi_rank / y_size, y_rank = mpi_rank % y_size;
+    dist = ((x_rank + x_slide + x_size) % x_size) * y_size + (y_rank + y_slide + y_size) % y_size;
+    source = ((x_rank - x_slide + x_size) % x_size) * y_size + (y_rank - y_slide + y_size) % y_size;
+}
+
+// Posts the size handshake (MPI, host) and the data transfer (NCCL, on `stream`); the caller synchronizes the stream.
+template <typename ElemT>
+size_t NcclSlidePost(const ElemT *A, size_t sizeA, thrust::device_vector<ElemT> &B, int x_size, int y_size, int x_slide, int y_slide,
+                     MPI_Comm comm, ncclComm_t nccl_comm, cudaStream_t stream, int tag)
+{
+    int dist, source;
+    Slide2dPeers(comm, x_size, y_size, x_slide, y_slide, dist, source);
+    size_t send_size = sizeA, recv_size = 0;
+    MPI_Sendrecv(&send_size, 1, SBD_MPI_SIZE_T, dist, tag, &recv_size, 1, SBD_MPI_SIZE_T, source, tag, comm, MPI_STATUS_IGNORE);
+    B.resize(recv_size);
+    // the send buffer was written on the legacy default stream
+    cudaEvent_t ready;
+    SBD_CHECK_CUDA(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    SBD_CHECK_CUDA(cudaEventRecord(ready, 0));
+    SBD_CHECK_CUDA(cudaStreamWaitEvent(stream, ready, 0));
+    SBD_CHECK_CUDA(cudaEventDestroy(ready));
+    SBD_CHECK_NCCL(ncclGroupStart());
+    if (send_size != 0) SBD_CHECK_NCCL(ncclSend(A, send_size * sizeof(ElemT), ncclChar, dist, nccl_comm, stream));
+    if (recv_size != 0) SBD_CHECK_NCCL(ncclRecv(thrust::raw_pointer_cast(B.data()), recv_size * sizeof(ElemT), ncclChar, source, nccl_comm, stream));
+    SBD_CHECK_NCCL(ncclGroupEnd());
+    return recv_size;
+}
+
+template <typename ElemT>
+void Mpi2dSlide(const thrust::device_vector<ElemT> &A, thrust::device_vector<ElemT> &B, int x_size, int y_size, int x_slide, int y_slide,
+                MPI_Comm comm, ncclComm_t nccl_comm)
+{
+    SBD_NVTX_RANGE_COLOR("Mpi2dSlide(NCCL)", __LINE__);
+    NcclSlidePost(thrust::raw_pointer_cast(A.data()), A.size(), B, x_size, y_size, x_slide, y_slide, comm, nccl_comm, cudaStream_t(0), 0);
+    SBD_CHECK_CUDA(cudaStreamSynchronize(0));
+}
+#endif
+
 template <typename ElemT>
 void Mpi2dSlide(const thrust::device_vector<ElemT> &A,
                 thrust::device_vector<ElemT> &B,
@@ -355,7 +400,25 @@ protected:
     std::vector<ElemT> h_recv_buf;
     thrust::device_vector<ElemT>* p_B;
 #endif
+#ifdef SBD_USE_NCCL
+    cudaStream_t nccl_stream = nullptr;
+    bool nccl_posted = false;
+#endif
 public:
+#ifdef SBD_USE_NCCL
+    ~Mpi2dSlider() { if (nccl_stream) cudaStreamDestroy(nccl_stream); }
+
+    void ExchangeAsync(const thrust::device_vector<ElemT> &A, thrust::device_vector<ElemT> &B, int x_size, int y_size, int x_slide, int y_slide,
+                       MPI_Comm comm, ncclComm_t nccl_comm, size_t task)
+    {
+        SBD_NVTX_RANGE_COLOR("ExchangeAsync(NCCL)", __LINE__);
+        if (!nccl_stream) SBD_CHECK_CUDA(cudaStreamCreateWithFlags(&nccl_stream, cudaStreamNonBlocking));
+        send_size = A.size();
+        recv_size = NcclSlidePost(thrust::raw_pointer_cast(A.data()), A.size(), B, x_size, y_size, x_slide, y_slide, comm, nccl_comm,
+                                  nccl_stream, int(task * 2));
+        nccl_posted = true;
+    }
+#endif
     Mpi2dSlider()
     {
         send_size = 0;
@@ -454,6 +517,15 @@ public:
     {
         SBD_NVTX_RANGE_COLOR("Sync", __LINE__);
         bool recv = false;
+#ifdef SBD_USE_NCCL
+        if (nccl_posted) {
+            SBD_CHECK_CUDA(cudaStreamSynchronize(nccl_stream));
+            recv = recv_size > 0;
+            nccl_posted = false;
+            send_size = recv_size = 0;
+            return recv;
+        }
+#endif
         if (send_size > 0) {
             MPI_Status st;
             SBD_NVTX_RANGE_COLOR("MPI_Wait", 0);
