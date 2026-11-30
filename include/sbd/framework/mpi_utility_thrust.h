@@ -316,8 +316,8 @@ void _Mpi2dSlide(const ElemT* A,
 }
 
 #ifdef SBD_USE_NCCL
-// The 2-D slide through NCCL point-to-point on the communicator's NCCL twin (same rank order). MPI point-to-point of device
-// buffers between nodes fails on some fabrics (Rikyu, HPC-X 2.25-2.50: UCX RDMA put of a CUDA buffer) where NCCL works.
+// The 2-D slide on the communicator's NCCL twin (same rank order): MPI point-to-point of device buffers
+// between nodes crashes in UCX with some HPC-X releases (seen on 2.25 and 2.50).
 inline void Slide2dPeers(MPI_Comm comm, int x_size, int y_size, int x_slide, int y_slide, int &dist, int &source)
 {
     int mpi_rank;
@@ -406,6 +406,9 @@ protected:
 #endif
 public:
 #ifdef SBD_USE_NCCL
+    // owns nccl_stream
+    Mpi2dSlider(const Mpi2dSlider &) = delete;
+    Mpi2dSlider &operator=(const Mpi2dSlider &) = delete;
     ~Mpi2dSlider() { if (nccl_stream) cudaStreamDestroy(nccl_stream); }
 
     void ExchangeAsync(const thrust::device_vector<ElemT> &A, thrust::device_vector<ElemT> &B, int x_size, int y_size, int x_slide, int y_slide,

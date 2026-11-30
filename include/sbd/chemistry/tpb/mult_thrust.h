@@ -1471,11 +1471,12 @@ void MultTPBThrust<ElemT>::run(
                     int adetslide = helper[extask].adetShift - helper[extask + 1].adetShift;
                     int bdetslide = helper[extask].bdetShift - helper[extask + 1].bdetShift;
 #ifdef SBD_USE_NCCL
-                    slide_mpi2d.ExchangeAsync(T[active_T], T[recv_T], adet_comm_size, bdet_comm_size, adetslide, bdetslide, this->b_comm_,
-                                              this->b_nccl_comm_, extask);
-#else
-                    slide_mpi2d.ExchangeAsync(T[active_T], T[recv_T], adet_comm_size, bdet_comm_size, adetslide, bdetslide, this->b_comm_, extask);
+                    if (mpi_size_b > 1)   // b_nccl_comm exists only then
+                        slide_mpi2d.ExchangeAsync(T[active_T], T[recv_T], adet_comm_size, bdet_comm_size, adetslide, bdetslide, this->b_comm_,
+                                                  this->b_nccl_comm_, extask);
+                    else
 #endif
+                    slide_mpi2d.ExchangeAsync(T[active_T], T[recv_T], adet_comm_size, bdet_comm_size, adetslide, bdetslide, this->b_comm_, extask);
                     task_sent = extask + 1;
                     break;
                 }

@@ -83,11 +83,11 @@ __device__ inline uint32_t gather_lower_u32(const uint32_t *p, uint32_t lo, uint
 }
 
 // Launch geometry, same convention as SBD_TPB_BLOCK_SIZE / SBD_TPB_MIN_BLOCKS_PER_SM in mult_thrust.h.
-// The alpha-beta kernel carries __launch_bounds__ because the compiler's own register allocation is poor
-// for it (nvhpc 26.3: 80 registers); capping it at 64 was faster on every nvhpc release from 26.3 to 26.11.
+// The alpha-beta kernel carries __launch_bounds__ because the compiler's own register allocation is poor for it.
 //   SBD_GATHER_TILE_BLOCK_SIZE / _MIN_BLOCKS_PER_SM  alpha-beta kernel
 //   SBD_GATHER_BLOCK_SIZE                            single and double excitation kernels
-//   SBD_GATHER_TILE_ROWS                             bras per thread in the alpha-beta kernel (8 is a sharp optimum)
+//   SBD_GATHER_TILE_ROWS                             bras per thread in the alpha-beta kernel
+//   SBD_GATHER_XB                                    alpha neighbours per staging round (1 or 2)
 #ifndef SBD_GATHER_TILE_BLOCK_SIZE
   #define SBD_GATHER_TILE_BLOCK_SIZE 512
 #endif
@@ -274,7 +274,7 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
                       size_t nA, const uint64_t *epsA, const uint32_t *offA, const uint2 *nbA, size_t nB,
                       const uint64_t *Sb, const uint32_t *offB, const uint2 *nbB, const uint2 *ellB,
                       const double *I2pk, size_t npair, const double *I2sq, uint32_t psh, float degB, int can_stage, uint32_t xb, uint32_t kc) {
-  // xb staged T rows (kS each) then xb integral rows; a ket range longer than kc is staged in chunks of kc so that two blocks fit on an SM
+  // xb staged T chunks (kc each), then xb integral rows
   extern __shared__ double sm[];
   const uint32_t ia = bA0 + uint32_t(rank) + uint32_t(blockIdx.x) * uint32_t(nrank);
   if (ia >= bA1) return;
@@ -310,8 +310,8 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
       }
     }
     if (stage) {
-      // the ket range in chunks [lo, hi) of kc (one chunk when it fits): each row's entries are sorted by ket, so a chunk's entries are a
-      // contiguous run found once per row and chunk; xb0[r] / n[r] then track the unconsumed part of the row
+      // ket chunks [lo, hi): a row's entries are sorted by ket, so each chunk is a contiguous run of len[r] entries
+      // and xb0[r] / n[r] track the rest. The search stays outside the neighbour loop to keep its bounds fixed.
       for (uint32_t lo = 0; lo < uint32_t(kS); lo += kc) {
         const uint32_t hi = min(uint32_t(kS), lo + kc);
         uint32_t len[SBD_GATHER_TILE_ROWS];
