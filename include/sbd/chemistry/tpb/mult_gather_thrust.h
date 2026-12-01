@@ -14,9 +14,9 @@ element is assembled from per-excitation tables instead of being re-derived from
 The sign factorizations reproduce SBD's interleaved-layout parity() and TwoExcite() exactly.
 
 TpbGather::build() verifies what the tables assume; when a check fails the path switches itself off
-and the kernels in mult_thrust.h run unchanged. Supported: real, spin-symmetric (restricted)
-integrals, at most 62 orbitals, one electron count per string set, strings in SBD's bit layout,
-fewer than 2^31 strings per set.
+and the kernels in mult_thrust.h run unchanged. Supported: real integrals, spin-symmetric or, in a
+-D_UHF build, spin-dependent; at most 62 orbitals, one electron count per string set, strings in
+SBD's bit layout, fewer than 2^31 strings per set.
 */
 #ifndef SBD_CHEMISTRY_TPB_MULT_GATHER_THRUST_H
 #define SBD_CHEMISTRY_TPB_MULT_GATHER_THRUST_H
@@ -44,12 +44,16 @@ static inline int gather_popc(uint64_t v) {
 }
 static inline int gather_ctz(uint64_t v) { return gather_popc((v & (~v + 1)) - 1); }
 
-__host__ __device__ inline size_t gather_pair(size_t p, size_t q) {
-  return p > q ? p * (p + 1) / 2 + q : q * (q + 1) / 2 + p;
-}
 __host__ __device__ inline double gather_pk(const double *pk, size_t ij, size_t kl) {
   const size_t hi = ij > kl ? ij : kl, lo = ij > kl ? kl : ij;
   return pk[hi * (hi + 1) / 2 + lo];
+}
+// (p, q), p >= q, of a pair index
+__host__ __device__ inline void gather_unpair(size_t pq, int &p, int &q) {
+  size_t a = 0;
+  while ((a + 1) * (a + 2) / 2 <= pq) ++a;
+  p = int(a);
+  q = int(pq - a * (a + 1) / 2);
 }
 
 // Parity of a 64-bit mask. nvc++ turns __popcll(m) & 1 into a long xor fold; one POPC of lo ^ hi is shorter.
@@ -333,7 +337,12 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
               const double v = Trow[j];
               dT[j - lo] = gather_parity(em & Sb[kB0 + j]) ? -v : v;
             }
+#ifdef _UHF
+            const double *Gr = I2sq + (size_t(ea.y & 0x7fffffffu) << psh);   // (alpha pair | beta pair) has no packed form
+            for (size_t j = threadIdx.x; j < npair; j += blockDim.x) dG[j] = Gr[j];
+#else
             for (size_t j = threadIdx.x; j < npair; j += blockDim.x) dG[j] = gather_pk(I2pk, ea.y & 0x7fffffffu, j);
+#endif
           }
           __syncthreads();
           const uint32_t off = kB0 + lo;   // shared index of ket q is q - off
@@ -406,7 +415,7 @@ gather_ab_kernel(size_t rank, size_t nrank, const uint64_t *list, const uint32_t
 // ---- setup kernels -----------------------------------------------------------------------------
 template <class I1T, class I2T>
 __global__ void gather_single_setup(size_t n, const uint64_t *S, const uint32_t *off, const uint2 *nb,
-                                    I1T I1, I2T I2, double *Fs, uint64_t *Ra, uint64_t *Rb) {
+                                    I1T I1, I2T I2, int sp, double *Fs, uint64_t *Ra, uint64_t *Rb) {
   const size_t x = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (x >= n) return;
   const uint64_t sx = S[x];
@@ -414,10 +423,10 @@ __global__ void gather_single_setup(size_t n, const uint64_t *S, const uint32_t 
     const uint64_t sy = S[nb[e].x];
     const int i = __ffsll(sx & ~sy) - 1, a = __ffsll(sy & ~sx) - 1;
     const int lo = i < a ? i : a, hi = i < a ? a : i;
-    double f = I1.Value(2 * a, 2 * i);
+    double f = I1.Value(2 * a + sp, 2 * i + sp);
     for (uint64_t m = sx; m; m &= m - 1) {
       const int r = __ffsll(m) - 1;
-      f += I2.Value(2 * a, 2 * i, 2 * r, 2 * r) - I2.Value(2 * a, 2 * r, 2 * r, 2 * i);
+      f += I2.Value(2 * a + sp, 2 * i + sp, 2 * r + sp, 2 * r + sp) - I2.Value(2 * a + sp, 2 * r + sp, 2 * r + sp, 2 * i + sp);
     }
     Fs[e] = f;
     Ra[e] = ((uint64_t(1) << hi) - 1) & ~((uint64_t(1) << lo) - 1);
@@ -425,34 +434,43 @@ __global__ void gather_single_setup(size_t n, const uint64_t *S, const uint32_t 
   }
 }
 
-__global__ void gather_nb_setup(size_t n, size_t npair, const uint64_t *S, const double *I2pk, double *NB) {
+// NB of a string set of spin sp: Coulomb field of its strings on a pair of the other spin
+template <class I2T>
+__global__ void gather_nb_setup(size_t n, size_t npair, const uint64_t *S, I2T I2, int sp, double *NB) {
   const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= n * npair) return;
   const size_t pair = idx / n, z = idx % n;
+  int p, q;
+  gather_unpair(pair, p, q);
   double acc = 0.0;
   for (uint64_t m = S[z]; m; m &= m - 1) {
-    const size_t r = __ffsll(m) - 1;
-    acc += gather_pk(I2pk, pair, r * (r + 1) / 2 + r);
+    const int r = __ffsll(m) - 1;
+    acc += I2.Value(2 * p + 1 - sp, 2 * q + 1 - sp, 2 * r + sp, 2 * r + sp);
   }
   NB[idx] = acc;
 }
 
-__global__ void gather_double_setup(size_t m, const uint32_t *orb, const uint32_t *sig, const double *I2pk, double *V) {
+template <class I2T>
+__global__ void gather_double_setup(size_t m, const uint32_t *orb, const uint32_t *sig, I2T I2, int sp, double *V) {
   const size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (e >= m) return;
   const uint32_t o = orb[e];
-  const size_t I = o & 255, J = (o >> 8) & 255, A = (o >> 16) & 255, B = (o >> 24) & 255;
-  const double v = gather_pk(I2pk, gather_pair(A, I), gather_pair(B, J)) - gather_pk(I2pk, gather_pair(A, J), gather_pair(B, I));
+  const int I = 2 * (o & 255) + sp, J = 2 * ((o >> 8) & 255) + sp, A = 2 * ((o >> 16) & 255) + sp, B = 2 * ((o >> 24) & 255) + sp;
+  const double v = I2.Value(A, I, B, J) - I2.Value(A, J, B, I);
   V[e] = sig[e] ? -v : v;
 }
 
-// square integral table for gather_ab_kernel: row ij holds (ij|kl) at column kl, rows padded to P = 2^psh
-__global__ void gather_i2sq_setup(size_t npair, uint32_t psh, const double *I2pk, double *out) {
+// square integral table for gather_ab_kernel: row ij (alpha pair) holds (ij|kl) at column kl (beta pair), rows padded to P = 2^psh
+template <class I2T>
+__global__ void gather_i2sq_setup(size_t npair, uint32_t psh, I2T I2, double *out) {
   const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x, P = size_t(1) << psh;
   if (idx >= npair * P) return;
   const size_t ij = idx >> psh, kl = idx & (P - 1);
-  const double v = kl < npair ? gather_pk(I2pk, ij, kl) : 0.0;
-  out[(ij << psh) + kl] = v;
+  if (kl >= npair) { out[idx] = 0.0; return; }
+  int i, j, k, l;
+  gather_unpair(ij, i, j);
+  gather_unpair(kl, k, l);
+  out[idx] = I2.Value(2 * i, 2 * j, 2 * k + 1, 2 * l + 1);
 }
 
 template <class I1T>
@@ -493,7 +511,7 @@ struct GatherSet {
 
   template <class I1T, class I2T>
   void build(const std::vector<uint64_t> &str, size_t norb, const I1T &I1, const I2T &I2,
-             const double *I2pk) {
+             int sp) {   // sp: spin of this set, 0 alpha, 1 beta
     n = str.size();
     // single-excitation graph (CSR over bra strings, entries sorted by ket) and eps masks
     std::vector<uint32_t> o(n + 1, 0), nbh;
@@ -535,10 +553,10 @@ struct GatherSet {
     {   // single excitations
       F.resize(std::max<size_t>(m, 1)); Rs_a.resize(std::max<size_t>(m, 1)); Rs_b.resize(std::max<size_t>(m, 1));
       gather_single_setup<<<(n + 127) / 128, 128>>>(n, thrust::raw_pointer_cast(S.data()), thrust::raw_pointer_cast(off.data()),
-          reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(nb.data())), I1, I2,
+          reinterpret_cast<const uint2 *>(thrust::raw_pointer_cast(nb.data())), I1, I2, sp,
           thrust::raw_pointer_cast(F.data()), thrust::raw_pointer_cast(Rs_a.data()), thrust::raw_pointer_cast(Rs_b.data()));
       NB.resize(n * npair);
-      gather_nb_setup<<<(n * npair + 255) / 256, 256>>>(n, npair, thrust::raw_pointer_cast(S.data()), I2pk, thrust::raw_pointer_cast(NB.data()));
+      gather_nb_setup<<<(n * npair + 255) / 256, 256>>>(n, npair, thrust::raw_pointer_cast(S.data()), I2, sp, thrust::raw_pointer_cast(NB.data()));
     }
     {   // double excitations
       auto mid = [](int lo, int hi) { return hi - lo > 1 ? (((uint64_t(1) << hi) - 1) & ~((uint64_t(1) << (lo + 1)) - 1)) : uint64_t(0); };
@@ -574,7 +592,7 @@ struct GatherSet {
       thrust::device_vector<uint32_t> dorb(orb.begin(), orb.end());
       V.resize(std::max<size_t>(ket.size(), 1));
       gather_double_setup<<<(ket.size() + 255) / 256, 256>>>(ket.size(), thrust::raw_pointer_cast(dorb.data()),
-                                                             thrust::raw_pointer_cast(dsig.data()), I2pk,
+                                                             thrust::raw_pointer_cast(dsig.data()), I2, sp,
                                                              thrust::raw_pointer_cast(V.data()));
     }
     cudaDeviceSynchronize();
@@ -635,22 +653,26 @@ public:
       for (uint64_t s : *set)
         if (gather_popc(s) != ne || (norb < 64 && (s >> norb) != 0)) return fail("strings with differing electron count or bits beyond norb");
     }
+#ifdef _UHF
+    shared = false;   // the tables differ by spin even for equal string lists
+#else
     thrust::device_vector<double> flag(1, 0.0);
     gather_i1_check<<<(norb * norb + 127) / 128, 128>>>(norb, I1, thrust::raw_pointer_cast(flag.data()));
     cudaDeviceSynchronize();
     if (double(flag[0]) != 0.0) return fail("one-body integrals are not spin symmetric");
-    I2pk = I2pk_dev;
-    norb_ = norb;
     shared = (as == bs);
+#endif
+    I2pk = I2pk_dev;   // packed layout, read by the restricted alpha-beta kernel only
+    norb_ = norb;
     {
       const size_t npair = norb * (norb + 1) / 2;
       psh_ = 0;
       while ((size_t(1) << psh_) < npair) ++psh_;
       I2sq.resize(npair << psh_);
-      gather_i2sq_setup<<<((npair << psh_) + 255) / 256, 256>>>(npair, psh_, I2pk_dev, thrust::raw_pointer_cast(I2sq.data()));
+      gather_i2sq_setup<<<((npair << psh_) + 255) / 256, 256>>>(npair, psh_, I2, thrust::raw_pointer_cast(I2sq.data()));
     }
-    A.build(as, norb, I1, I2, I2pk);
-    if (!shared) B.build(bs, norb, I1, I2, I2pk);
+    A.build(as, norb, I1, I2, 0);
+    if (!shared) B.build(bs, norb, I1, I2, 1);
     ok = true;
     std::cout << " SBD gather tables: alpha strings " << as.size() << (shared ? " (shared with beta)" : "")
               << ", beta strings " << bs.size() << ", single entries " << A.nb.size() / 2
